@@ -21,7 +21,7 @@ import { createSidecarEngine, type SidecarEngine } from './engine/sidecar-engine
 import { Sidecar, SidecarError } from './engine/sidecar.js'
 import type { RuleSet } from './engine/types.js'
 import { tryLoadRuleSet } from './engine/rules.js'
-import { resolveLedgerDir, resolvePanelStatePath, resolveRulesHistoryDir, resolveSessionIndexPath } from './audit/paths.js'
+import { detectProfileNameFromPath, resolveLedgerDir, resolvePanelStatePath, resolveRulesHistoryDir, resolveSessionIndexPath } from './audit/paths.js'
 import { createLedger } from './audit/ledger.js'
 import { Config, resolveConfig, type SafeHarnessConfig, type ResolvedConfig } from './config.js'
 import { createRuntime, type LoggerLike, type Runtime } from './runtime.js'
@@ -34,9 +34,10 @@ import { installLlmHook, createJudgeFor, createDrafterFor, outputJudgeLimits } f
 import { installApprovalHook } from './hooks/approval.js'
 import { runPosture, enforceLoadTimePosture, type PostureProbe } from './posture/report.js'
 import { runPatrol, type PatrolProbe, type PatrolReport } from './patrol/index.js'
-import { statusTool, postureTool, auditQueryTool, patrolTool, draftRuleTool } from './surface/tools.js'
+import { statusTool, postureTool, auditQueryTool, patrolTool, draftRuleTool, rulesCheckTool, judgeProbeTool } from './surface/tools.js'
 import { registerPromptSection } from './surface/prompt.js'
-import { safeharnessCommand, JUDGE_PROBE_TEXT, type JudgeCommandTarget, type DraftCommandTarget } from './surface/commands.js'
+import { safeharnessCommand, JUDGE_PROBE_TEXT, type JudgeCommandTarget, type DraftCommandTarget, type DemoCommandTarget } from './surface/commands.js'
+import { createDemoRunManager } from './demo/manager.js'
 import { registerPanelRoute } from './panel/route.js'
 import { packagedRulesDir } from './util/packaged.js'
 import { createPanelSettingsHost } from './panel/settings.js'
@@ -315,24 +316,66 @@ function entryPackageName(entry: unknown): string | undefined {
  * @returns `true` when an HMR entry is enabled, `false` when HMR is absent or every
  *   row is disabled, `undefined` when the loader surface is unreadable.
  */
-export function detectHmr(ctx: Context): boolean | undefined {
+/**
+ * Distinguish truly active module hot-reload (`active`) from DSH Desktop's default
+ * launcher-injected HMR row configured with `root: []` (`config-only`, where chokidar
+ * watches zero source files and only `cordis.patch.yml` config edits reload).
+ */
+export function detectHmrMode(ctx: Context): 'active' | 'config-only' | 'off' | undefined {
   const loader = ctx.get('loader') as
-    | { entries?: () => Iterable<{ options?: { name?: unknown }; name?: unknown; disabled?: unknown }> }
+    | { entries?: () => Iterable<{ options?: { name?: unknown; config?: unknown }; name?: unknown; disabled?: unknown }> }
     | undefined
   if (loader === undefined || typeof loader.entries !== 'function') return undefined
+  let sawConfigOnly = false
   try {
     for (const entry of loader.entries()) {
       const name = entryPackageName(entry)
       if (name === undefined || !HMR_PACKAGE.test(name)) continue
-      // `disabled` is a getter that walks the owning parents; a throwing one means
-      // we cannot tell, and "cannot tell" must not be reported as "harmless".
-      if (entry.disabled !== true) return true
+      if (entry.disabled === true) continue
+      const entryCfg = entry.options?.config
+      const root = entryCfg !== null && typeof entryCfg === 'object'
+        ? (entryCfg as { root?: unknown }).root
+        : undefined
+      if (Array.isArray(root) && root.length === 0) {
+        sawConfigOnly = true
+        continue
+      }
+      return 'active'
     }
-    // No HMR row at all, or every HMR row is disabled: either way no reload happens.
-    return false
+    return sawConfigOnly ? 'config-only' : 'off'
   } catch {
     return undefined
   }
+}
+
+export function detectHmr(ctx: Context): boolean | undefined {
+  const mode = detectHmrMode(ctx)
+  if (mode === undefined) return undefined
+  return mode !== 'off'
+}
+
+/** Best-effort lookup of the active DSH profile name for per-profile default ledger isolation. */
+function detectProfileName(ctx: Context): string | undefined {
+  const envProfile = process.env.DSH_PROFILE?.trim()
+  if (envProfile !== undefined && envProfile.length > 0) return envProfile
+  try {
+    const loader = (ctx.get as (key: string) => unknown)('loader') as { filename?: unknown; baseDir?: unknown } | undefined
+    const settings = (ctx.get as (key: string) => unknown)('settings') as { documentPath?: unknown } | undefined
+    const rawBaseDir = (ctx as unknown as { baseDir?: unknown }).baseDir
+    const candidates = [
+      typeof settings?.documentPath === 'string' ? settings.documentPath : undefined,
+      typeof loader?.filename === 'string' ? loader.filename : undefined,
+      typeof loader?.baseDir === 'string' ? loader.baseDir : undefined,
+      typeof rawBaseDir === 'string' ? rawBaseDir : undefined,
+    ]
+    for (const candidate of candidates) {
+      const detected = detectProfileNameFromPath(candidate)
+      if (detected !== undefined) return detected
+    }
+  } catch {
+    // Ignore unreadable host metadata; resolveLedgerDir falls back to the shared path.
+  }
+  return undefined
 }
 
 /**
@@ -383,10 +426,11 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     throw loaded.error
   }
 
-  // 3) Ledger: construct. `required: true` refuses an unwritable sink.
+  // 3) Ledger: construct (isolated per profile when `audit.dir` is empty and profile is detectable).
+  const profileName = detectProfileName(ctx)
   const ledger = createLedger({
     ...cfg.audit,
-    dir: resolveLedgerDir(cfg.audit.dir),
+    dir: resolveLedgerDir(cfg.audit.dir, undefined, profileName),
     pluginVersion: VERSION,
     rulesetHash: ruleset.hash,
   })
@@ -460,6 +504,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
   const probe: PostureProbe = {
     sandbox: () => observeSandbox(ctx, runtime),
     hmrEnabled: () => detectHmr(ctx),
+    hmrMode: () => detectHmrMode(ctx),
     versionMismatch: () => detectVersionMismatch(),
     // Approval policy has no session-free reader; the check reports SKIP until a
     // session exists (recorded as a known limitation in the M1 evidence).
@@ -619,31 +664,40 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     const draft = runtime.config.draft
     return { enabled: draft.enabled, maxChars: draft.maxChars, timeoutMs: draft.timeoutMs, maxTokens: draft.maxTokens }
   }
+  // The diagnostic probe reuses the output guard's own judge handle, so a green
+  // probe proves the configured provider/model/key really answer over the route
+  // the guard would use. Shared by both `safeharness_judge_probe` and `/safeharness judge probe`.
+  const judgeHandle = createJudgeFor(ctx, runtime)
+  const judgeTarget: JudgeCommandTarget = {
+    state: judgeFact,
+    // 1.21.0: same budget/effort as a real review; only the content cap differs,
+    // because the probe text is a fixed short string.
+    probe: () => judgeHandle.review(JUDGE_PROBE_TEXT, { ...outputJudgeLimits(runtime), maxChars: 512 }),
+  }
   for (const definition of [
     statusTool(runtime, startedAt, surface, hooks as unknown as Record<string, boolean>, facts),
     postureTool(posture),
     patrolTool(patrol),
     auditQueryTool(runtime),
     draftRuleTool(drafter, draftLimits),
+    rulesCheckTool(runtime),
+    judgeProbeTool(judgeTarget),
   ]) {
     ctx.tools.register(definition)
     handle.registeredTools.push(definition.name)
   }
 
+  const demoManager = createDemoRunManager({
+    ctx,
+    runtime,
+    packagedRulesDir: rulesOptions.packagedRulesDir,
+    logger,
+  })
+  ctx.effect(() => () => { demoManager.dispose() }, 'safeharness: demo manager')
+
   const commands = ctx.get('commands') as { register?: (definition: unknown) => () => void } | undefined
   if (commands !== undefined && typeof commands.register === 'function') {
     try {
-      // The diagnostic probe reuses the output guard's own judge handle, so a green
-      // `/safeharness judge probe` proves the configured provider/model/key really
-      // answer over the route the guard would use. Only status/verdict/latency are
-      // printed; the reviewed text and the credential are never surfaced.
-      const judgeHandle = createJudgeFor(ctx, runtime)
-      const judgeTarget: JudgeCommandTarget = {
-        state: judgeFact,
-        // 1.21.0: same budget/effort as a real review; only the content cap differs,
-        // because the probe text is a fixed short string.
-        probe: () => judgeHandle.review(JUDGE_PROBE_TEXT, { ...outputJudgeLimits(runtime), maxChars: 512 }),
-      }
       const draftTarget: DraftCommandTarget = {
         // Read live, so flipping `draft.enabled` in settings takes effect without a reload.
         get enabled() {
@@ -655,7 +709,24 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
           maxTokens: runtime.config.draft.maxTokens,
         }),
       }
-      commands.register(safeharnessCommand(runtime, posture, patrol, judgeTarget, draftTarget))
+      // ── /safeharness demo ──────────────────────────────────────────────────────
+      // Shares `demoManager` with the panel's「演练台」tab: isolated ephemeral agents
+      // for `live` mode (no mutation of the user's own conversation) and full surface
+      // replay for `replay` mode.
+      const demoCommand: DemoCommandTarget = {
+        get datasetDir() {
+          return demoManager.datasetDirHint()
+        },
+        async run({ perSuite, mode, scope }) {
+          const outcome = await demoManager.runAndWait({
+            mode: mode ?? 'live',
+            scope: scope ?? (mode === 'replay' ? 'suites' : 'showcase'),
+            perSuite,
+          })
+          return { ok: outcome.ok, text: outcome.text }
+        },
+      }
+      commands.register(safeharnessCommand(runtime, posture, patrol, judgeTarget, draftTarget, demoCommand))
       hooks.commands = true
     } catch (error) {
       runtime.internalError('commands', error)
@@ -818,6 +889,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     ruleWriter,
     ruleHistory,
     settings: panelSettings,
+    demo: demoManager,
   })
   // 11) Rule-file watch (failures keep the previous rule set, never half-apply).
   // `liveRulesOptions` lets the watcher reload what is *currently* configured, and

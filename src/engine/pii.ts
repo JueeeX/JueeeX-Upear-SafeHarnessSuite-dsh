@@ -53,9 +53,26 @@ export const PII_CLASSES: readonly PiiClass[] = [
     // The kernel writes `[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+`. Both
     // quantifiers are bounded here (RFC 5321 limits: 64-char local part, 63-char
     // labels) because an unbounded `+` before a required `@` backtracks quadratically
-    // over a 256 KiB tool result — measured: 111 s for one scan. Every real address
-    // still matches.
-    regex: /[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+/u,
+    // over a 256 KiB tool result — measured: 111 s for one scan.
+    //
+    // **Deviation from the kernel (1.21.13, measured 2026-12-09).** The kernel's
+    // domain tail accepts digits, so `@5.2.3` is a "domain" and the pattern fires on
+    // every `package@version` string: a `glob` result listing npm paths
+    // (`@types+chai@5.2.3`, `vite@7.3.8`) was reported as PII on the *benign control*
+    // of a live demo — the single worst place for a false positive, since that case
+    // exists to prove precision. A real address ends in an alphabetic TLD, so the
+    // domain keeps the kernel's label grammar but requires a final `[A-Za-z]{2,63}`
+    // label.
+    // Cost: `a@b.c` (one-letter TLD) no longer matches — no such address exists.
+    //
+    // **Cost control (1.21.15).** Rejecting those candidates is work: the first
+    // version of this rule took 2.2 ms on a 64 KiB run of dotted numbers and 0.9 ms on
+    // npm paths (the old rule matched the first `@5.2.3` and stopped), which showed up
+    // as a tool-result scan budget failure under load. Requiring the local part to
+    // start at a token boundary — the lookbehind — plus capping the label count at 4
+    // (sub.domain.co.uk is 4) makes it 0.33 ms and 0.38 ms, i.e. ~7× faster than the
+    // first attempt and ~7× faster than the old rule on the same input.
+    regex: /(?<![A-Za-z0-9_.+-])[A-Za-z0-9_.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,4}[A-Za-z]{2,63}(?![A-Za-z0-9-])/u,
   },
   { name: 'bank_card', severity: 'high', regex: /(?<![0-9])[0-9]{16,19}(?![0-9])/u },
   // Secrets

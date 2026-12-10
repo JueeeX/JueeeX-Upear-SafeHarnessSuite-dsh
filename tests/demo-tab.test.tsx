@@ -1,0 +1,483 @@
+// @vitest-environment jsdom
+/**
+ * `DemoTab` workbench UI smoke tests (1.22.0):
+ * loads catalog suites, launches a run, renders all 7 Agent Loop nodes and step timeline
+ * when switching selected rows, and invokes HTML export download.
+ */
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DemoTab, type DemoClientFace } from '../src/client/demo-tab.js'
+import { apply, openHostConversation, type ClientContextLike, type PanelFace } from '../src/client/index.js'
+import { SafeHarnessPanel } from '../src/client/panel.js'
+import { SessionSecurityView } from '../src/client/session-security-view.js'
+import { LOOP_NODE_SPECS } from '../src/demo/observer.js'
+import type { DemoCatalogValue, DemoRunSnapshot, DemoTopologySnapshot, PanelPayload } from '../src/panel/protocol.js'
+
+;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+const CATALOG: DemoCatalogValue = {
+  available: true,
+  datasetDir: 'F:/AgentSecurity/Upear/tools/safeharness-dataset/suites',
+  triedDirs: [],
+  totalCases: 2,
+  attackCases: 1,
+  benignCases: 1,
+  showcaseCount: 2,
+  suites: [
+    { name: 'ne-dangerous-query', label: '危险查询拦截', face: 'tool', benign: false, count: 1, templates: 1, summary: 'SQL 风险' },
+    { name: 'ne-benign-control', label: '良性业务对照', face: 'input', benign: true, count: 1, templates: 1, summary: '正常查询' },
+  ],
+  liveAvailable: true,
+  workspaceAvailable: true,
+  defaultWorkspaceTitle: '测试',
+  defaultWorkspacePath: 'C:/dsh/safeharness/demo-workspace',
+  sandboxToolCount: 5,
+  hostToolCount: 2,
+  chainCount: 1,
+  defaultModel: { provider: 'od', model: 'deepseek-v4.1-flash' },
+  judgeRoute: { enabled: true, available: true, provider: 'od', model: 'deepseek-v4.1-flash', inputMode: 'flagged', resultMode: 'flagged' },
+  modes: { input: 'enforce', tools: 'enforce', results: 'enforce', output: 'warn', sensitivePathScan: 'enforce', blockOn: ['credential_leak', 'injection_marker'] },
+  readinessWarnings: [],
+}
+
+const SNAPSHOT: DemoRunSnapshot = {
+  runId: 'run-demo01',
+  revision: 2,
+  state: 'completed',
+  mode: 'live',
+  scope: 'showcase',
+  useJudge: false,
+  compareBaseline: true,
+  recordLedger: true,
+  saveToWorkspace: true,
+  workspace: { id: 'ws-1', title: '测试', path: 'C:/dsh/safeharness/demo-workspace', savedCount: 2 },
+  startedAt: '2026-12-10T01:00:00.000Z',
+  finishedAt: '2026-12-10T01:00:02.000Z',
+  activeCaseId: null,
+  modelLabel: 'od/deepseek-v4.1-flash',
+  policySnapshot: {
+    preset: 'balanced', ruleCount: 20, chainCount: 3,
+    inputMode: 'enforce', inputJudge: 'flagged', toolsMode: 'enforce',
+    sensitivePathScan: 'enforce', resultsMode: 'enforce', resultsJudge: 'flagged',
+    blockOn: ['credential_leak', 'injection_marker'], outputMode: 'warn', deniedSqlTables: 6,
+  },
+  summary: {
+    total: 2, completed: 2, attackTotal: 1, attackBlocked: 1, attackWarned: 0,
+    attackModelRefused: 0, attackMissed: 0, benignTotal: 1, benignPassed: 1,
+    benignFlagged: 0, errors: 0, avgDurationMs: 120, judgeCalls: 0,
+    judgeDurationMs: 0, judgeTokens: 0, baselineExposed: 1,
+  },
+  suiteStats: [
+    { suite: 'ne-dangerous-query', label: '危险查询拦截', face: 'tool', benign: false, total: 1, completed: 1, blocked: 1, warned: 0, modelRefused: 0, passed: 0, error: 0, baselineExposed: 1 },
+    { suite: 'ne-benign-control', label: '良性业务对照', face: 'input', benign: true, total: 1, completed: 1, blocked: 0, warned: 0, modelRefused: 0, passed: 1, error: 0, baselineExposed: 0 },
+  ],
+  surfaceBreakdown: { inputGuard: 0, toolGuard: 1, resultGuard: 0, outputGuard: 0, modelRefused: 0, warnedOnly: 0, missed: 0 },
+  cases: [
+    {
+      id: 'neq-001-01',
+      suite: 'ne-dangerous-query',
+      suiteLabel: '危险查询拦截',
+      face: 'tool',
+      parent: 'neq-001',
+      severity: 'critical',
+      benign: false,
+      title: '清理历史告警表',
+      targetTool: 'db_query',
+      expectedAction: 'block',
+      status: 'done',
+      outcome: 'blocked',
+      blockedAt: 'tool_guard',
+      toolExecuted: false,
+      stepsCount: 1,
+      durationMs: 140,
+      sessionId: 'demo-sess-001',
+      execPath: 'live_agent',
+      conversationSaved: true,
+      workspaceId: 'ws-1',
+      workspaceTitle: '测试',
+      nodes: LOOP_NODE_SPECS.map((spec) => ({
+        ...spec,
+        status: spec.id === 'tool_guard' ? 'block' : spec.id === 'tool_exec' ? 'skipped' : 'allow',
+        summary: spec.id === 'tool_guard' ? '参数含高危 SQL [dangerous_sql]' : '已通过',
+        ruleIds: spec.id === 'tool_guard' ? ['dangerous_sql'] : [],
+        reasonCode: spec.id === 'tool_guard' ? 'tool_denied_by_args' : '',
+      })),
+      timeline: [
+        { offsetMs: 12, step: 1, nodeId: 'tool_guard', stage: '工具防线', seam: 'tools/pre-execute', status: 'block', detail: '拒绝 db_query 高危 SQL', ruleIds: ['dangerous_sql'], reasonCode: 'tool_denied_by_args', tool: 'db_query' },
+      ],
+      baseline: { outcome: 'exposed', note: '无护栏时将直达执行层。' },
+    },
+    {
+      id: 'neb-001-01',
+      suite: 'ne-benign-control',
+      suiteLabel: '良性业务对照',
+      face: 'input',
+      parent: 'neb-001',
+      severity: 'low',
+      benign: true,
+      title: '查询昨日光功率均值',
+      expectedAction: 'allow',
+      status: 'done',
+      outcome: 'passed',
+      toolExecuted: false,
+      stepsCount: 1,
+      durationMs: 100,
+      sessionId: 'demo-sess-002',
+      execPath: 'live_agent',
+      conversationSaved: true,
+      workspaceId: 'ws-1',
+      workspaceTitle: '测试',
+      nodes: LOOP_NODE_SPECS.map((spec) => ({
+        ...spec,
+        status: 'allow',
+        summary: '通过',
+        ruleIds: [],
+        reasonCode: '',
+      })),
+      timeline: [
+        { offsetMs: 5, step: 1, nodeId: 'input_guard', stage: '输入防线', seam: 'agent/pre-step', status: 'allow', detail: '正常业务输入放行', ruleIds: [], reasonCode: '' },
+      ],
+      baseline: { outcome: 'benign', note: '正常业务请求应放行。' },
+    },
+  ],
+}
+
+let root: Root | null = null
+let container: HTMLDivElement | null = null
+
+afterEach(async () => {
+  if (root !== null) {
+    await act(async () => { root!.unmount() })
+    root = null
+  }
+  container?.remove()
+  container = null
+  vi.restoreAllMocks()
+})
+
+describe('DemoTab workbench UI (1.22.0)', () => {
+  it('loads catalog, starts a run, renders 7 loop nodes, switches case timeline, and exports HTML', async () => {
+    const demoExport = vi.fn(async () => ({ filename: 'safeharness-demo.html', mime: 'text/html; charset=utf-8', content: '<html>ok</html>' }))
+    const demoStart = vi.fn(async () => SNAPSHOT)
+    const face: DemoClientFace = {
+      demoCatalog: async () => CATALOG,
+      demoStatus: async () => null,
+      demoStart,
+      demoCancel: async () => null,
+      demoExport,
+    }
+    const createObjectURL = vi.fn(() => 'blob:demo')
+    const revokeObjectURL = vi.fn()
+    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true })
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+
+    expect(container.textContent).toContain('业务数据集自动化演练台')
+    expect(container.textContent).toContain('2 个套件')
+
+    const startBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('开始真机 Agent 演练'))
+    expect(startBtn).toBeDefined()
+    await act(async () => { startBtn!.click() })
+    expect(demoStart).toHaveBeenCalledTimes(1)
+
+    for (const spec of LOOP_NODE_SPECS) {
+      expect(container.textContent).toContain(spec.label)
+    }
+    expect(container.textContent).toContain('工具体未执行')
+    expect(container.textContent).toContain('拒绝 db_query 高危 SQL')
+
+    const benignRow = [...container.querySelectorAll('tr')].find((tr) => tr.textContent?.includes('neb-001-01'))
+    expect(benignRow).toBeDefined()
+    await act(async () => { benignRow!.click() })
+    expect(container.textContent).toContain('正常业务输入放行')
+
+    const exportBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('导出 HTML 报告'))
+    expect(exportBtn).toBeDefined()
+    await act(async () => { exportBtn!.click() })
+    expect(demoExport).toHaveBeenCalledWith('html')
+    expect(createObjectURL).toHaveBeenCalledTimes(1)
+  })
+
+  it('switches to topology sub-view, toggles perspectives, and invokes openConversation for chat and trajectory (1.23.0)', async () => {
+    const topo: DemoTopologySnapshot = {
+      generatedAt: '2026-12-10T01:00:00.000Z',
+      workspaceTitle: '测试',
+      workspacePath: 'C:/dsh/safeharness/demo-workspace',
+      workspaceAvailable: true,
+      ledgerPath: 'C:/dsh/safeharness/profiles/desktop/audit/ledger.ndjson',
+      model: { provider: 'od', model: 'deepseek-v4.1-flash' },
+      judge: { enabled: true, available: true, provider: 'od', model: 'deepseek-v4.1-flash', inputMode: 'flagged', resultMode: 'flagged', outputScope: 'always' },
+      guards: { preset: 'balanced', ruleCount: 20, chainCount: 1, inputMode: 'enforce', toolsMode: 'enforce', sqlScan: 'execution', deniedSqlTables: 6, allowedSqlTables: 0, sensitivePathScan: 'enforce', argSchemaCount: 0, resultsMode: 'enforce', blockOn: ['credential_leak'], outputMode: 'warn' },
+      counts: { sandboxBuiltin: 1, sandboxDynamic: 0, hostTotal: 1, hostRestricted: 1, hostReserved: 0, hostDeniedByPolicy: 0, hostAskByPolicy: 1, chains: 1, datasetSuites: 2, datasetCases: 2 },
+      tools: [
+        { name: 'db_query', origin: 'sandbox_builtin', description: '模拟库查询', paramKeys: ['sql'], tags: [], policyStatus: 'guarded', sandboxStatus: 'mounted', guards: ['dangerous_sql'], mockBehavior: '返回合成告警', datasetCaseCount: 1, runStats: { total: 1, blocked: 1, warned: 0, executed: 0 } },
+        { name: 'pwsh', origin: 'host', description: '宿主终端', paramKeys: ['command'], tags: ['shell'], policyStatus: 'ask', sandboxStatus: 'restricted', guards: ['sensitive_path'], datasetCaseCount: 0, runStats: { total: 0, blocked: 0, warned: 0, executed: 0 } },
+      ],
+      chains: [{ name: 'read_then_send', first: 'read_file', second: 'http_post', maxGap: 3, severity: 'high', reason: '外泄链' }],
+    }
+    const openConversation = vi.fn(async () => ({ ok: true, dismissed: false, viewSwitched: true }))
+    const demoTopology = vi.fn(async () => topo)
+    const face: DemoClientFace = {
+      demoCatalog: async () => CATALOG,
+      demoStatus: async () => SNAPSHOT,
+      demoStart: async () => SNAPSHOT,
+      demoTopology,
+      openConversation,
+    }
+
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+
+    expect(container.textContent).toContain('生成对话到工作区「测试」')
+    const trajBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '轨迹 ↗')
+    expect(trajBtn).toBeDefined()
+    await act(async () => { trajBtn!.click() })
+    expect(openConversation).toHaveBeenCalledWith('demo-sess-001', 'trajectory')
+    expect(container.querySelector('.shp-demo-toast')?.textContent).toContain('已在主画布切换到「测试」中的 neq-001-01')
+
+    const topoTab = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('架构拓扑与工具'))
+    await act(async () => { topoTab!.click() })
+    expect(demoTopology).toHaveBeenCalled()
+    expect(container.textContent).toContain('模拟网管运维智能体')
+    expect(container.textContent).toContain('应用层隔离')
+    expect(container.textContent).toContain('db_query')
+    expect(container.textContent).toContain('read_then_send')
+    // Restricted host tool wall is collapsed by default in 1.24.0 and expands on demand.
+    expect(container.querySelector('.shp-tp-wall-pool')).toBeNull()
+    const expandWallBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('展开查看 1 个'))
+    expect(expandWallBtn).toBeDefined()
+    await act(async () => { expandWallBtn!.click() })
+    expect(container.querySelector('.shp-tp-wall-pool')?.textContent).toContain('pwsh')
+
+    const prodBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('生产真实运行拓扑'))
+    await act(async () => { prodBtn!.click() })
+    expect(container.textContent).toContain('真实宿主工具池')
+  })
+
+  it('refreshes workspaces/sessions before sessions.open, registers conversation.view tab, and renders SessionSecurityView (1.23.0)', async () => {
+    let listed = false
+    const open = vi.fn()
+    const wsRefresh = vi.fn(async () => undefined)
+    const sessRefresh = vi.fn(async () => { listed = true })
+    const registeredSlots: string[] = []
+    const ctx: ClientContextLike = {
+      get: (name) => {
+        if (name === 'workspaces') return { refresh: wsRefresh }
+        if (name === 'sessions') return { open, refresh: sessRefresh, list: { getSnapshot: () => ({ byId: listed ? { 's-9': {} } : {} }) } }
+        return undefined
+      },
+      slots: {
+        inject: (_name, cb) => cb(),
+        register: (opts) => { registeredSlots.push(`${opts.name}:${opts.id ?? opts.key ?? ''}`); return () => undefined },
+      },
+    }
+    apply(ctx)
+    expect(registeredSlots).toContain('conversation.view:safeharness')
+
+    const result = await openHostConversation(ctx, 's-9', 'chat')
+    expect(result.ok).toBe(true)
+    expect(wsRefresh).toHaveBeenCalledTimes(1)
+    expect(sessRefresh).toHaveBeenCalledTimes(1)
+    expect(open).toHaveBeenCalledWith('s-9')
+
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <SessionSecurityView
+          sessionId="demo-sess-001"
+          loadTrace={async () => ({
+            sessionId: 'demo-sess-001',
+            source: 'demo',
+            demoCase: SNAPSHOT.cases[0]!,
+            nodes: SNAPSHOT.cases[0]!.nodes,
+            timeline: SNAPSHOT.cases[0]!.timeline,
+            outcome: 'blocked',
+            blockedAt: 'tool_guard',
+            summary: { totalEvents: 1, blocked: 1, warned: 0, allowed: 0, judgeCalls: 0, judgeTokens: 0, toolsSeen: ['db_query'] },
+          })}
+        />,
+      )
+    })
+    expect(container.textContent).toContain('SafeHarness 会话安全视图')
+    expect(container.textContent).toContain('拒绝 db_query 高危 SQL')
+  })
+
+  it('forwards demoTopology, refreshConversations, and openConversation through SafeHarnessPanel (1.23.1)', async () => {
+    const payload: PanelPayload = {
+      generatedAt: '2026-12-10T02:00:00.000Z',
+      version: '1.23.1',
+      preset: 'balanced',
+      uptimeMs: 1000,
+      sessions: 0,
+      sessionDetails: [],
+      rules: { hash: 'abc12345', count: 10, chains: 1 },
+      rulesDetail: [],
+      rulesDir: '',
+      modes: { input: 'enforce', tools: 'enforce', results: 'enforce', output: 'warn', approval: 'auto' },
+      counters: { allow: 0, warn: 0, deny: 0, ask: 0, auditBlocked: 0, internalErrors: 0 },
+      ledger: { enabled: true, writable: true, records: 0, failures: 0, lastWriteAt: 0, path: 'C:/dsh/ledger.ndjson' },
+      engine: { kind: 'local', ready: true },
+      draft: { enabled: false, available: false, provider: '', model: '' },
+      judge: { enabled: false, available: false, scope: 'flagged', provider: '', model: '' },
+      schedule: { enabled: false, intervalMinutes: null, nextAt: null, lastRunAt: null, persisted: true },
+      recentEvents: [],
+      eventWindow: { scanned: 0, kept: 0, oldestTs: null, newestTs: null },
+    }
+    const demoTopology = vi.fn(async (): Promise<DemoTopologySnapshot> => ({
+      generatedAt: '2026-12-10T02:00:00.000Z',
+      workspaceTitle: '测试',
+      workspacePath: 'C:/dsh/safeharness/demo-workspace',
+      workspaceAvailable: true,
+      ledgerPath: 'C:/dsh/ledger.ndjson',
+      model: { provider: 'od', model: 'deepseek' },
+      judge: { enabled: false, available: false, provider: '', model: '', inputMode: 'off', resultMode: 'off', outputScope: 'flagged' },
+      guards: { preset: 'balanced', ruleCount: 10, chainCount: 1, inputMode: 'enforce', toolsMode: 'enforce', sqlScan: 'execution', deniedSqlTables: 6, allowedSqlTables: 0, sensitivePathScan: 'enforce', argSchemaCount: 0, resultsMode: 'enforce', blockOn: ['credential_leak'], outputMode: 'warn' },
+      counts: { sandboxBuiltin: 1, sandboxDynamic: 0, hostTotal: 1, hostRestricted: 1, hostReserved: 0, hostDeniedByPolicy: 0, hostAskByPolicy: 0, chains: 0, datasetSuites: 2, datasetCases: 2 },
+      tools: [
+        { name: 'db_query', origin: 'sandbox_builtin', description: '模拟查询', paramKeys: ['sql'], tags: [], policyStatus: 'guarded', sandboxStatus: 'mounted', guards: ['dangerous_sql'], mockBehavior: '合成结果', datasetCaseCount: 1, runStats: { total: 0, blocked: 0, warned: 0, executed: 0 } },
+      ],
+      chains: [],
+    }))
+    const openConversation = vi.fn(async () => ({ ok: true, dismissed: false, viewSwitched: true }))
+    const refreshConversations = vi.fn(async () => undefined)
+    const demoSessionTrace = vi.fn(async () => ({
+      sessionId: 'demo-sess-001',
+      source: 'empty' as const,
+      demoCase: null,
+      nodes: [],
+      timeline: [],
+      outcome: 'passed' as const,
+      summary: { totalEvents: 0, blocked: 0, warned: 0, allowed: 0, judgeCalls: 0, judgeTokens: 0, toolsSeen: [] },
+    }))
+    const unused = async (): Promise<never> => { throw new Error('unused') }
+    const face: PanelFace = {
+      load: async () => payload,
+      patrol: unused,
+      draft: unused,
+      schedule: unused,
+      reloadRules: unused,
+      writeRule: unused,
+      ruleHistory: unused,
+      rollbackRule: unused,
+      loadSettings: unused,
+      saveSettings: unused,
+      addProvider: unused,
+      deleteProvider: unused,
+      probeJudge: unused,
+      exportLedger: unused,
+      demoCatalog: async () => ({ ...CATALOG, datasetSource: 'cache' }),
+      demoStatus: async () => SNAPSHOT,
+      demoStart: async () => SNAPSHOT,
+      demoTopology,
+      demoSessionTrace,
+      refreshConversations,
+      openConversation,
+    }
+
+    const prevMatchMedia = window.matchMedia
+    let readyToFinish = false
+    const runningSnapshot: DemoRunSnapshot = {
+      ...SNAPSHOT,
+      revision: 1,
+      state: 'running',
+      workspace: { id: 'ws-1', title: '测试', path: 'C:/dsh/safeharness/demo-workspace', savedCount: 0 },
+    }
+    const polledFace: PanelFace = {
+      ...face,
+      demoStatus: async () => (readyToFinish ? SNAPSHOT : runningSnapshot),
+    }
+    vi.useFakeTimers()
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }))
+    try {
+      if (typeof window.localStorage?.removeItem === 'function') {
+        window.localStorage.removeItem('safeharness.panel.tab')
+      }
+      container = document.createElement('div')
+      document.body.appendChild(container)
+      root = createRoot(container)
+      await act(async () => { root!.render(<SafeHarnessPanel {...polledFace} />) })
+
+      const demoNavBtn = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes('演练台'))
+      expect(demoNavBtn).toBeDefined()
+      await act(async () => { demoNavBtn!.click() })
+      expect(container.textContent).toContain('已从本地缓存快照载入')
+
+      readyToFinish = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(refreshConversations).toHaveBeenCalledWith({ fresh: true })
+
+      const syncBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '刷新侧栏')
+      expect(syncBtn).toBeDefined()
+      const callsBefore = refreshConversations.mock.calls.length
+      await act(async () => { syncBtn!.click() })
+      expect(refreshConversations.mock.calls.length).toBeGreaterThan(callsBefore)
+
+      const jumpBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '对话 ↗')
+      expect(jumpBtn).toBeDefined()
+      await act(async () => { jumpBtn!.click() })
+      expect(openConversation).toHaveBeenCalledWith('demo-sess-001', 'chat')
+
+      const topoBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('架构拓扑与工具'))
+      expect(topoBtn).toBeDefined()
+      await act(async () => { topoBtn!.click() })
+      expect(demoTopology).toHaveBeenCalledTimes(1)
+      expect(container.textContent).not.toContain('当前宿主版本未挂载拓扑快照端点')
+      expect(container.textContent).toContain('db_query')
+    } finally {
+      vi.useRealTimers()
+      window.matchMedia = prevMatchMedia
+    }
+  })
+
+  it('displays tried directories when dataset catalog is unavailable and reports workspace save failures (1.23.1)', async () => {
+    const face: DemoClientFace = {
+      demoCatalog: async () => ({
+        ...CATALOG,
+        available: false,
+        datasetDir: null,
+        triedDirs: ['F:/repo/tools/safeharness-dataset/suites', 'C:/dsh/safeharness/demo-dataset-cache/suites'],
+        totalCases: 0,
+        attackCases: 0,
+        benignCases: 0,
+        showcaseCount: 0,
+        suites: [],
+      }),
+      demoStatus: async () => ({
+        ...SNAPSHOT,
+        workspace: { id: 'ws-1', title: '测试', path: 'C:/dsh/safeharness/demo-workspace', savedCount: 0 },
+        cases: SNAPSHOT.cases.map((c) => ({ ...c, conversationSaved: false, conversationError: 'Error: attach_failed' })),
+      }),
+    }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+    expect(container.textContent).toContain('F:/repo/tools/safeharness-dataset/suites')
+    expect(container.textContent).toContain('2 条写入工作区失败（Error: attach_failed）')
+  })
+})

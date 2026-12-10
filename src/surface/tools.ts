@@ -11,6 +11,9 @@ import type { PatrolReport } from '../patrol/index.js'
 import { AUDIT_KINDS } from '../audit/types.js'
 import type { AuditKind } from '../audit/types.js'
 import type { DraftKind, DraftResult, RuleDrafter } from '../draft/rule.js'
+import { checkRulesDirectory } from '../engine/rules.js'
+import { packagedRulesDir } from '../util/packaged.js'
+import type { JudgeCommandTarget } from './commands.js'
 import { VERSION } from '../version.js'
 
 /**
@@ -303,6 +306,122 @@ export function auditQueryTool(runtime: Runtime): ToolDefinition {
         ...(typeof args.kind === 'string' && args.kind.length > 0 ? { kind: args.kind as AuditKind } : {}),
       })
       return toJson({ count: records.length, limit, records })
+    },
+    isConcurrencySafe: () => true,
+  })
+}
+
+/** `safeharness_rules_check`: validate a rules directory using the real loader without applying changes. */
+export function rulesCheckTool(runtime: Runtime): ToolDefinition {
+  return defineTool({
+    name: 'safeharness_rules_check',
+    description:
+      'Validate a SafeHarness rules directory (packaged + dir + inline) with the real rule loader '
+      + 'without loading or changing the active rule set. Read-only; defaults to configured `rules.dir`.',
+    parameters: {
+      dir: {
+        type: 'string',
+        description: 'Optional rules directory path to validate (defaults to configured `rules.dir`).',
+      },
+    },
+    output: {
+      schema: { type: 'json' },
+      render: (_args, value) => asText(value),
+    },
+    execute(args) {
+      const given = typeof args.dir === 'string' ? args.dir : undefined
+      const result = checkRulesDirectory({
+        configuredDir: runtime.config.rules.dir,
+        ...(given === undefined ? {} : { givenDir: given }),
+        packagedRulesDir: packagedRulesDir(),
+        inline: runtime.config.rules.inline,
+      })
+      if (result.status === 'not_configured') {
+        return Promise.resolve(toJson({
+          ok: false,
+          status: 'not_configured',
+          reason: '`rules.dir` is not configured — pass a `dir` path to check',
+          applied: false,
+        }))
+      }
+      if (result.status === 'not_found') {
+        return Promise.resolve(toJson({
+          ok: false,
+          status: 'not_found',
+          source: result.source,
+          dir: result.dir,
+          reason: 'directory not found',
+          applied: false,
+        }))
+      }
+      if (result.ok) {
+        return Promise.resolve(toJson({
+          ok: true,
+          status: 'ok',
+          source: result.source,
+          dir: result.dir,
+          ruleCount: result.ruleCount,
+          chainCount: result.chainCount,
+          rulesetHash: result.rulesetHash.slice(0, 12),
+          applied: false,
+        }))
+      }
+      const shown = result.problems.slice(0, 10)
+      return Promise.resolve(toJson({
+        ok: false,
+        status: 'invalid',
+        source: result.source,
+        dir: result.dir,
+        problemCount: result.problems.length,
+        problems: shown,
+        truncated: result.problems.length - shown.length,
+        note: 'nothing was loaded or changed',
+        applied: false,
+      }))
+    },
+    isConcurrencySafe: () => true,
+  })
+}
+
+/** `safeharness_judge_probe`: run one canary connectivity self-check over the configured judge route. */
+export function judgeProbeTool(judge: JudgeCommandTarget): ToolDefinition {
+  return defineTool({
+    name: 'safeharness_judge_probe',
+    description:
+      'Run one tiny canary connectivity probe against the configured SafeHarness output judge route '
+      + 'to verify provider/model/credential reachability. Read-only; returns status, verdict, and metrics only.',
+    parameters: {},
+    output: {
+      schema: { type: 'json' },
+      render: (_args, value) => asText(value),
+    },
+    async execute() {
+      const live = judge.state()
+      const route = `${live.provider}/${live.model}`
+      if (!live.available) {
+        return toJson({
+          ok: false,
+          status: 'unavailable',
+          available: false,
+          enabled: live.enabled,
+          scope: live.scope,
+          route,
+          reason: 'this profile composes no llm service, nothing to probe',
+        })
+      }
+      const result = await judge.probe()
+      return toJson({
+        ok: result.status === 'ok',
+        status: result.status,
+        verdict: result.verdict,
+        blocked: result.blocked,
+        available: true,
+        enabled: live.enabled,
+        scope: live.scope,
+        route,
+        labels: result.labels,
+        metrics: result.metrics,
+      })
     },
     isConcurrencySafe: () => true,
   })

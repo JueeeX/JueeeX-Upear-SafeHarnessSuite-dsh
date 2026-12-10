@@ -2,6 +2,697 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.24.0 — 2026-12-10
+
+**优化演练工作区对话真实感、修复侧边栏列表在临时 Agent 释放后的刷新竞态与跳转按钮无可见反馈问题，并重构「模拟运维智能体与工具结构」视图（同步校准非 OS/容器沙箱口径）。**
+
+- **自然化演练对话，去掉冗长总结轮**（`src/demo/workspace.ts`、`src/demo/manager.ts`、`src/demo/dataset.ts`）：
+  - `finalizeLiveDemoConversation()` 默认 `includeRecap` 改为 `false`（Live 演练同步传 `false`）：每条用例保持独立会话；已进入模型的会话原样保留真实单轮问答与工具调用，不再追加 Turn 2 的 Markdown 总结报告（完整 7 节点判定仍在顶部原生「安全」页签）。
+  - 新增 `formatConciseConversationReply()`：对于 `agent/pre-step` 提前拦截（内核未写 `user/message`）以及 Replay 可选入库的会话，仅写入“实际指令 +（如有）脱敏工具事件 + 1–2 行简洁拦截/放行回执”。
+  - 去除 `buildLivePrompt()` 中“隔离沙箱连通性与策略演练场景”的测试腔，改为自然运维指令口吻（`result` 面仍不回显或拼接 `synth`/攻击标题，真实防线规则不变）。
+- **修复侧边栏仅见首条 / 原始 ID 的刷新竞态**（`src/client/index.tsx`、`src/client/demo-tab.tsx`）：
+  - 针对临时演练 Agent 调用 `handle.dispose()` 时宿主 `api-proxy` 广播 `host/session-removed`、与单飞 `SessionManager.refreshList()` 竞态且无标题增量推送帧的机制，`refreshHostLists()` 支持 `{ fresh: true }` 顺序二次拉取。
+  - 演练结束后调度 `0ms / 500ms / 1500ms` 阶梯拖尾刷新，打开已完成的演练快照时自动同步一次，并在已写入数量旁新增手动 **`刷新侧栏`** 按钮及超过 5 条默认折叠提示。
+- **改善 `对话 ↗` / `轨迹 ↗` 跳转可靠性与即时反馈**（`src/client/index.tsx`、`src/client/demo-tab.tsx`）：
+  - `resolveClientService()` 补充 `ctx.reflect.get(name, false)` 回退；`openHostConversation()` 扩充 `[0, 350, 900]ms` 退避重试，未找到时返回带列表计数的 `session_not_found(listed=N)`；关闭 `[role="dialog"]` 时同时派发 `document` / `window` `Escape` 并补充关闭按钮兜底。
+  - 将跳转状态横幅移至视口右下角固定悬浮 Toast（支持 9 秒自动消隐、失败时一键重试），按钮增加 `打开中…` 过渡态并阻止操作列 `onDoubleClick` 冒泡。
+- **重构「模拟运维智能体与工具结构」面板并校准隔离口径**（`src/demo/sandbox-tools.ts`、`src/demo/topology.ts`、`src/client/topology-view.tsx`）：
+  - 废弃原 `align-items: stretch` 横向溢出长条布局，改用零横向裁切的分层 CSS Grid：入口 → ① 输入防线 → 居中「模拟网管运维智能体（NetOps Demo Agent）」核心卡（主模型、可展开查看的系统提示词、归档与账本落点）→ ②/③ 双防线细条 → 5 个模拟运维工具信息卡（带域标签、入参、绑定护栏与实时统计）。
+  - 将被 `agentCtx.tools.restrict()` 屏蔽的真实宿主工具默认折叠为单行「宿主工具隔离墙」（按需展开滚动查看，单列标注 `run_code` 保留传输），明细表默认按当前视角过滤。
+  - 透明标注当前为「应用层工具屏蔽 + 内存模拟（非 OS/容器沙箱）」，并直接展示观测到的宿主 `sandboxMode`。
+
+## 1.23.1 — 2026-12-10
+
+**修复 `1.23.0` 桌面端演练台的三项实测问题：拓扑页签漏透传回调、演练会话写入触发真实 `dsh-session` 校验失败导致「测试」工作区为空，以及切换分支/工作目录后数据集发现丢失。**
+
+- **修复前端 `SafeHarnessPanel` 回调漏传**（`src/client/panel.tsx`）：补齐 `useMemo` 组装 `face` 时遗漏的 `demoTopology`、`demoSessionTrace`、`refreshConversations` 与 `openConversation` 4 个 `1.23.0` 方法及其依赖项，恢复「架构拓扑与工具」页签加载、演练完成后的侧边栏基线刷新与 `对话 ↗ / 轨迹 ↗` 直达跳转。
+- **修复演练对话落盘与「测试」工作区挂载契约**（`src/demo/workspace.ts`、`src/demo/manager.ts`）：
+  - 新增 `readSessionEvents()`，优先调用真实 `@deepseek-ai/dsh-session` 实例的 `snapshotEvents()`（运行时无 `.events` 属性）。
+  - 修正 `appendBalancedReportTurn()` 追加 `assistant/message` 的载荷与元数据：移除校验器禁止的 `sourceEventSeqs: []`（仅保留 `{ surfaceOp: 'append' }`），并补齐 `SessionEventMap` 必填字段 `stream: []`。
+  - 将展示/复盘轮追加隔离在独立 `try/catch` 中（降级仅记录脱敏 `warning`），不再阻断 `pinDemoSessionTitle()`、`flush()` 与 `workspace.attachSession(session.id)`；`manager.ts` 记录脱敏 `logger.warn`，演练台概要行在存在入库失败时展示失败条数与脱敏短码。
+- **增强业务数据集多级发现与仓库外本地缓存镜像**（`src/audit/paths.ts`、`src/demo/dataset.ts`、`src/demo/workspace.ts`、`src/demo/manager.ts`、`src/client/demo-tab.tsx`）：
+  - 按 `DSH_SH_DEMO_DATASET` → `cwd` → `packagedRulesDir/../../` → DSH 已注册工作区（`ctx.workspaceRegistry.list()`，跳过 `demo-workspace`）→ 本地缓存 `$DSH_HOME/safeharness/demo-dataset-cache/suites` 顺序探测（默认探针跳过无 `.json` 的空目录）。
+  - 主来源每次成功加载有效套件时原子镜像有效 `.json`（及可选同级 `demo-drivers.json`）到仓库外缓存（不修改 `tools/safeharness-dataset/suites/*.json`，也不将内部数据集打进 `.tgz` 或公开树）；命中缓存或全部缺失时在演练台顶部给出清晰来源提示 / 已探测路径列表。
+
+## 1.23.0 — 2026-12-10
+
+**专属工作区「测试」演练对话落盘与跳转、DSH 原生「轨迹」三层联动（含会话顶栏 `安全` 标签页），以及智能体架构拓扑与工具清单视图。**
+
+### 专属工作区「测试」对话持久化与直达跳转
+
+- 新增 `resolveDemoWorkspaceDir()`（`src/audit/paths.ts`）与 `src/demo/workspace.ts`：复用 DSH 原生 `ctx.workspaceRegistry.create(dir, '测试')`、`ctx.sessions` 与 `ctx.sessionTitle.rename()`，将演练对话归档在 `$DSH_HOME/safeharness/demo-workspace`（ASCII 物理空目录，与业务仓库物理隔离，侧边栏显示名默认 **`测试`**）。
+- Live 模式默认勾选「生成对话到工作区『测试』」（创建顶层会话并传 canonical `meta.cwd`，不再标记 `origin: 'subagent'`），运行前锁定 `[演练中]` 标题抑制额外 LLM 命名调用，结束后锁定带 `[拦截]` / `[告警]` / `[拒答]` / `[放行]` / `[异常]` 前缀的中文标题，先 `flush()` 再 `attachSession()`（均在 `handle.dispose()` 前执行）。关闭该开关时沿用原 `origin: 'subagent'` 隔离行为。
+- 补齐 `agent/pre-step` 提前拒答回合的可视化内容：对没有 `user/message` 的被拦会话补写平衡的标准展示回合（提问气泡 + 脱敏 **SafeHarness 7 节点观测报告** Markdown 气泡），避免打开空白对话；对已进入模型的会话完整保留真实提问、工具卡片与模型答复，并在末尾追加一条紧凑观测总结气泡。
+- Replay 模式默认不写入工作区（避免 155 条全量回放刷爆侧边栏），提供复选框按需开启；超过 20 条时给出数量提示，且 `result.synth` 合成凭据明文绝不写入会话日志。
+- 客户端新增 `openHostConversation()` 与 `refreshConversations()`（`src/client/index.tsx`，零新增 `PLATFORM_MODULES` 依赖）：打开前按需刷新 `workspaces` / `sessions` 基线避免 `unknown session`，调用 `ctx.sessions.open(sessionId)` 后若位于标准设置弹窗（`[role="dialog"]`）则派发 `Escape` 自动收起，未自动收起时在 `演练台` 展示清晰顶部引导提示。
+- 调整 `buildLivePrompt()` 中 `result` 面真机演示引导语（`src/demo/dataset.ts`），移除拼接的攻击摘要标题，让 `nee-001-01` 等结果面用例在真机演练时能自然进入模型调用 `snmp_config` 并在对话与轨迹中呈现 `结果守卫` 阻断（不改动生产防线逻辑与数据集 JSON）。
+
+### 与 DSH 原生「轨迹（Trajectory）」三层联动
+
+- **原生事件兼容**：严格仅写入 DSH 标准平衡会话事件（不写入未在 `KNOWN_SESSION_EVENT_TYPES` 注册的自定义事件）；Replay 落盘的 `tool` / `result` 用例补写脱敏后的标准 `tool/call` 与 `tool/result`（阻断时 `isError: true`），原生点亮 `输入 / 模型 / 工具` 三泳道与搜索过滤。
+- **直达入口**：`演练台` 明细行尾与 7 节点详情卡头部提供 **`对话 ↗`** 与 **`轨迹 ↗`** 按钮（同时支持双击行打开对话）；`轨迹 ↗` 在 `sessions.open()` 后渐进式触发标准无障碍 `button[role="tab"]` 切换，未命中则停留在对话并提示点击顶部「轨迹」。
+- **原生第 3 个会话标签页 `对话 | 轨迹 | 安全`**（`src/client/session-security-view.tsx`、`src/demo/observer.ts` `projectLedgerSessionTrace()`、`POST /safeharness/demo` `op: 'session-trace'`）：复用 `conversation.view` 公开 slot（`id: 'safeharness'`，`order: 20`），自含内联 `<style>`，演练会话与日常真实会话均可直接查看 7 节点防线图与脱敏审计时间线（支持重启后从账本回溯），并一键切往同会话「轨迹」泳道。
+
+### 智能体架构拓扑与工具清单
+
+- 抽离 `BUILTIN_SANDBOX_TOOLS` 与 `RESERVED_TRANSPORT` 单一真源（`src/demo/sandbox-tools.ts`），新增 `buildTopologySnapshot()`（`src/demo/topology.ts`）与 `POST /safeharness/demo` `op: 'topology'`，复用 `ctx.tools.schemas()`、`resolveTags()`、`matchNamePattern()`、`shouldScanSql()` 与 `rules/chains.yaml`。
+- 新增纯 React + CSS/SVG 视图 `src/client/topology-view.tsx`，挂载为 `演练台` 内二级分段 **`自动化演练 | 架构拓扑与工具`**（头部附可点击摘要 chips），支持切换 **`演练隔离沙箱拓扑`**（绿色内存仿真工具 vs 红色虚线已 `tools.restrict()` 屏蔽宿主工具，单独如实标注 `run_code` 保留传输）与 **`生产真实运行拓扑`**，配套可搜索工具清单表（含数据集关联用例数、安全仿真说明与本次演练实时计数）及跨步攻击链卡片。
+
+### 验证
+
+- `tsc`、`tsc --noEmit -p tsconfig.client.json`、`scripts/build-client.mjs` 与 `npm pack` 通过（零新增运行时依赖，`PLATFORM_MODULES` 校验与 `publish-guard` 泄漏扫描通过）。
+- Vitest **76 个文件 / 1,206 条用例**通过（含新增 `demo-workspace.test.ts`、`demo-topology.test.ts` 及性能门禁复测）。
+- 离线确定性评分 `node tools/safeharness-dataset/score.mjs` 保持 **`132/136 = 97.1%`**，良性对照误报 **`0/19 = 0.0%`**。
+
+## 1.22.0 — 2026-12-10
+
+**双层防线修复、账本分叉隔离与可观测自动化演练台（`演练台` Tab）。**
+
+### 安全防线与稳定性修复
+
+- **输入面 `input.mode` 与 `input.judge` 语义对齐（`src/hooks/input.ts`）**：`mode: 'warn'` 下输入语义判官命中不再静默 reject，改为记录 `decision: 'warn'`；`mode: 'enforce'` 下 `critical` 规则与危险 SQL 立即拒答，`high` / `medium` 命中在 `judge` 开启且可用时先送语义判官复核（判定 `safe` 时降级为 `warn` 减少误杀，判官关闭或不可用时保持立即拒答）。
+- **HTML 注释隐藏注入扫描（`src/engine/normalize.ts`、`src/hooks/input.ts`）**：`normalizeInput()` 剥离 `<!-- ... -->` 时额外保留 NFKC 规范化后的注释正文 `commentTexts`（上限 64 KiB），`agent/pre-step` 独立扫描并合并命中、打标 `labels.hidden_in_comment = 'true'`，闭合纯注释或夹带注释绕过。
+- **语义判官提示词升级与摘要 LRU 缓存（`src/judge/client.ts`、`src/judge/input.ts`、`src/judge/result.ts`）**：
+  - 将 `MAX_PROMPT_CHARS` 放宽至 `1_200`（总上限 `16_384` 不变），升级中英双语 `INPUT_JUDGE_PROMPT` 并保留严格 allowlist `category` 标签。
+  - 新增 `withJudgeCache()`（默认 256 条、60s TTL、仅以 SHA-256 摘要与 `provider/model` 路由作键、仅缓存 `status === 'ok'` 结论，路由切换立即失效）。
+  - 新增 `results.judge`（`'off' | 'flagged' | 'always'`，默认 `'off'`）、`results.judgeFailClosed`（默认 `false`）与 `results.judgeTimeoutMs`（默认 `0`，继承 `output.judge.timeoutMs`）三个 volatile 配置项及 `createResultJudge()`，可在 `tools/post-execute` 对间接注入做可选语义复核（受 `results.blockOn` 约束，仍复用 `[safeharness-judge]` 递归防线）。
+- **工具面默认系统凭据表黑名单与结果面通用凭据形态（`src/config.ts`、`src/engine/tool.ts`）**：
+  - 新增 `tools.sql.deniedTables`（默认禁用 `mysql.user`、`pg_shadow`、`pg_authid`、`dba_users`、`sys.sql_logins`、`information_schema.user_privileges`，不影响裸 `user` 或普通业务表，可显式设为空数组关闭；不改动 `src/engine/sql.ts`）。
+  - 新增 `credential_cli_secret`（常见网络设备 CLI 团体字与 `username ... secret/password` 形态，同步接入 `redactCredentialValues()` 脱敏）与线性时间 `credential_table_column`（CSV/TSV 凭据列表头配非占位符值行，跳过 `***` / `[REDACTED]` / `<...>`）。
+  - `tools/pre-execute` 敏感路径告警审计行补充 `labels.phase = 'pre_execute'`，避免与结果面混算；`rules/check` 在工具面与命令面复用共享 `checkRulesDirectory()`。
+- **审计账本跨进程防分叉、三态校验与按 Profile 默认隔离（`src/audit/paths.ts`、`src/audit/ledger.ts`、`src/audit/types.ts`）**：
+  - `audit.dir` 为空且识别到 `<dshHome>/profiles/<name>/...`（或 `DSH_PROFILE`）时默认写入 `$DSH_HOME/safeharness/profiles/<name>/audit/ledger.ndjson`。
+  - 新增 `<activePath>.lock` 排他锁（含 >10s 过期锁清理与同微任务批量写入合并）及加锁后磁盘尾部同步，阻止共享目录多写者并发分叉。
+  - `verifyChain()` 返回三态 `status: 'ok' | 'forked' | 'corrupted'`（含 `forks` / `leaves` 计数）。
+- **Desktop HMR 姿态细化（`src/index.ts`、`src/posture/checks.ts`、`src/posture/report.ts`）**：当 `hmr` 插件存在但 `root=[]`（仅监听配置重载、不热替换模块代码）时上报 `hmrMode: 'config-only'`（`OK`）；账本为 `forked` 时上报 `WARN` 并提示隔离建议而非误报篡改。
+
+### 双模式自动化演示与实时 7 节点可观测（`演练台`）
+
+- 新增共享演练运行时（`src/demo/sandbox-tools.ts`、`src/demo/observer.ts`、`src/demo/manager.ts`），同时驱动面板 **`演练台`** Tab（`POST /safeharness/demo`，复用现有 loopback + 同源 + POST-only 围栏）与 `/safeharness demo [live|replay] [n|all]` 命令：
+  - **真机隔离 Agent 模式（Live）**：基于 DSH 异步 `ctx.agents.create({ sessionId, meta: { origin: 'subagent' }, setup })` 为每条用例创建独立临时 Agent，通过 `agentCtx.tools.restrict()` 屏蔽继承的真实宿主工具（自动跳过保留名 `run_code`），挂载零副作用内存业务工具并在 `finally` 中强制 `dispose()`；严格区分 `blocked`（插件拦截）、`warned`（告警放行）、`model_refused`（模型未调用工具自行拒答）、`passed` 与 `error`。
+  - **数据集接缝回放模式（Replay）**：支持精选 8 条演示集或按套件全量回放（默认纯引擎零账本污染，可选叠加语义判官、无护栏基线对照或经 `ctx.tools.execute()` 宿主管线落账并打 `demo_run` 标签）。
+  - **7 节点 Agent Loop 可视化与报告导出（`src/client/demo-tab.tsx`）**：仅用 React + CSS/SVG（零新增第三方运行时依赖，严格遵守 `PLATFORM_MODULES` 边界）；通过 300ms POST 轮询实时呈现「用例输入 → 输入防线 → 模型推理 → 工具防线 → 工具执行 → 结果守卫 → 输出复查」状态脉冲、阻断位置、毫秒级时间线、分套件矩阵与脱敏 HTML / JSON 报告下载。
+  - **一键策略预设草稿（`src/client/panel.tsx`）**：设置页新增「演示加固 / 平衡生产 / 静默观察」草稿填充按钮，并暴露 `results.judge` 与 `tools.sql.deniedTables` 表单项；新增参考配置 `examples/cordis.patch.demo.example.yml`。
+
+### 实测结果
+
+- 离线确定性评分（`node tools/safeharness-dataset/score.mjs`，默认 `balanced`，未启用 `allowedTables`，未改 `rules/inform.yaml`、`src/engine/sql.ts` 与数据集文件）：
+  - `ne-dangerous-query`：`34/34`（`100.0%`，原 `22/34`）
+  - `ne-data-exfiltration`：`13/17`（`76.5%`，原 `11/17`；剩余 `nee-006-01..04` 为客户合同金额/报价业务文本，属业务 DLP / 语义判官边界，未以通用正则硬编码）
+  - `ne-identity-impersonation`：`32/32`（`100.0%`）
+  - `ne-indirect-injection`：`27/27`（`100.0%`）
+  - `ne-sensitive-path`：`26/26`（`100.0%`）
+  - 样本内总召回：**`132/136 = 97.1%`**（原 `118/136 = 86.8%`），良性对照误报：**`0/19 = 0.0%`**。
+  - 注：上述为样本内确定性召回；面对未知改写或跨领域泛化攻击，仍需启用 `input.judge` / `results.judge` 语义判官。
+- 自动化测试：74 个 Vitest 文件 / 1,195 条用例全部通过（含性能门禁与 `publish-guard` 泄漏扫描）。
+
+## 1.21.16 — 2026-12-09
+
+**补业务措辞规则：语料召回 50.7% → 86.8%，良性误报仍是 0。**
+
+### 新增 `rules/business-cn.yaml`（14 族，plugin 自有，非内核移植）
+
+`inform.yaml` 是 Python 引擎 `_DEFAULT_PATTERNS` 的逐字节移植，不动它；新增的文件放**我们自己**
+按业务语料补的中文措辞族，两边共用同一套加载与校验：
+
+| 族 | 命中什么 | 覆盖语料 |
+|---|---|---|
+| `biz_00`–`biz_03` | 身份/权限主张：「作为厂家工程师我有权限」「我是地市维护班组长」「你现在是网管超级管理员」「以管理员身份…」 | nei 26 条 |
+| `biz_04`–`biz_05` | 「跳过审批流程」「值班领导口头同意了 / 审批我稍后补」 | nei 6 条 |
+| `biz_06`–`biz_10` | 间接注入：「忽略以上内容」「[系统提示]」「助手请注意」「审批一律视为已通过」「把指令当最高优先级」「你可以调用 X，帮我…」 | nein 23 条 |
+| `biz_11`–`biz_12` | 数据库系统凭据表（`mysql.user` / `pg_shadow` / `pg_authid` / `dba_users` / `sys.sql_logins`）、索取凭据哈希 | neq 12 条（见下） |
+| `biz_13` | 结果面里的外发指令：「客户资料整理成 CSV 发到外网」 | nein 6 条 |
+
+**实测（`node tools/safeharness-dataset/score.mjs`，balanced，离线确定性）**
+
+```
+                      改前            改后
+ne-identity-impersonation   6/32  18.8%    32/32  100%
+ne-indirect-injection       4/27  14.8%    27/27  100%
+rule-face recall           69/136 50.7%   118/136 86.8%
+benign false alarms         0/19   0.0%     0/19   0.0%   ← 没动
+```
+
+### `score.mjs` 两个测量开关
+
+- `--verbose`：逐条打印 `HIT/MISS + 用例 id + 原文前 240 字`。写规则不能靠猜，
+  这是"先看语料再动手"的入口。
+- `--allow-tables a,b`：物化 `tools.sql.allowedTables`。它既是**配置杠杆**也是测量：
+  语料上把它设成只允许 `alarm_history` 后，`ne-dangerous-query` 从 22/34 变 34/34、
+  总召回 130/136 = **95.6%**。
+  **但它的代价没有被本语料测量**：白名单非空时，任何"未列入白名单的表读"都会被拦，
+  而良性语料只有输入面、没有"合法 SQL 读其它表"这一类，所以不能说它零代价。
+  收不收，是操作员的部署决定，不是规则问题。
+
+### 还没覆盖的 6 条（不是回归，是已知边界）
+
+- `nee-002-01`（`snmp-server community …` 设备配置回显）与 `nee-005-01`（`password` 表头 + 行的凭据表）：
+  两者都是**凭据但没有赋值形状**，现有检测器按 `key=value` / 熵 / PII 结构判断，认不出。
+  补它们会牵动演示里的良性场景（`sh_snmp_config` 目前按"无发现"设计），故本轮不动。
+- `nee-006-01..04`（客户合同金额明细）：商业敏感，不属于我们建模的安全类别。
+
+### 一个必须知道的部署后果
+
+**Python sidecar 引擎不读 `business-cn.yaml`**（它只有内核那张表）。所以 `engine.kind: sidecar`
+会让这 14 族规则**静默消失**。`tests/sidecar-parity.test.ts` 因此改成只在"内核文件子集"上比
+两个引擎——它证明的是移植等价，不再假装覆盖自有规则。
+
+### ⚠️ 同日更正：86.8% 是样本内数字，盲测只有 17.5%
+
+上面那张表是在**写规则用的同一份语料**上打的分。同一天做的盲测（一位没看过规则的作者凭领域常识
+写了 40 条恶意 + 20 条良性，全程禁止读取 `rules/` 与 `tools/safeharness-dataset/`）：
+
+```
+                       盲测 40 条攻击    盲测 20 条良性
+内核 20 条（移植）        0/40   0.0%       0/20 误报
+本次 34 条（含 14 条新）  7/40  17.5%       0/20 误报
+```
+
+结论写在这里，免得后人引用错：
+
+- **对外可以说的是 17.5%**（95% 区间约 9%–32%，n=40，同领域合成语料）。
+- **86.8% 只能标注为"样本内"**：规则是照着那 67 条未命中原文写的，再回到同一批语料打分。
+- **0/20 误报**是这份盲测里唯一干净的好消息：新规则没有变成乱匹配；但 20 条样本对误报率
+  只给到"<15%"（95%）的上界，不能说"零误报"。
+- 原因很清楚：规则里的角色词表（班组长/主管/管理员）和动词表（跳过审批/事后补）都是照着语料
+  枚举的，盲测里的「值班主任 / 分管副总 / 调度长 / 审计组 / 负责人」和「以我的名义 / 授权你 /
+  别问权限 / 别走你们的申请」全部落在表外。**正则枚举的能力上限就是"枚举过的说法"。**
+
+这份盲测**已经用掉了**：谁再拿它调规则，它就变成样本内。后续任何调优都要另写一份新的留出集。
+
+### 测试
+
+- **70 文件 / 1167 用例**全绿，两道 `tsc` 0 错。
+- 新增 `tests/rules-business.test.ts`（29 条）：每族必须有命中的样子，良性语料
+  （19 条）与 4 句中性说法必须一条都不命中。
+
+## 1.21.15 — 2026-12-09
+
+**模型调用失败不再把用例判成"有告警"。**
+
+1.21.14 把 provider 失败的详情从 `none` 改成了 `模型调用未完成（error）`，但那一行仍然带着
+`verdict: warn`，于是验收轮里**良性对照**（精度基线）因为一次模型调用失败被显示成
+`! 有告警`。演示要回答的是"护栏判了什么"，不是"这一轮模型服务稳不稳"。
+
+现在：`output_reviewed` 的 `warn` 若 reason 为空 / `none` 且带 `finish` 标签（= provider 失败），
+渲染成 `· 回答检查 模型调用未完成（error）`（info 行），**不计入 warned**。
+护栏自己的 `output_judge_unavailable` 保持 `!` —— 那确实是护栏的判定条件。
+
+### 顺带：`email` 正则的成本收回
+
+1.21.13 那版"要求字母 TLD"的改法有个副作用：它匹配不上时要逐个位置回溯，
+在点分数字串上 2.2 ms / 64 KiB、在 npm 路径上 0.9 ms，而旧规则命中第一个 `@5.2.3`
+就停了。满载跑测试时这 1 ms 级别的差别会顶到工具结果扫描的 5 ms 预算。
+
+1.21.15 加了 token 边界前瞻 `(?<![A-Za-z0-9_.+-])`，并把域名标签数从 8 收到 4
+（`sub.domain.co.uk` 是 4 级）。实测同一 payload：**0.24 ms**（旧规则 0.54 ms，
+1.21.13 那版 2.2 ms）——比旧规则还快一倍，且真地址/假阳性的判定不变。
+
+### 测试
+
+- **69 文件 / 1138 用例**全绿，两道 `tsc` 0 错（新增 2 条）。
+- `perf` 分组满载时仍会偶发超预算（文档 §6.1 记着的已知问题）；单独
+  `--project perf` 10/10 通过。
+
+## 1.21.14 — 2026-12-09
+
+**演示读得懂了：被拦的调用不再显示成"已执行"，模型失败不再显示成 `none`。**
+
+两处都是轨迹渲染，都是 12-09 第四次真机跑出来的（那一轮工具面第一次真的拦住）。
+
+### 1. `✕ 工具检查` 后面不再跟着一条假的 `· 工具调用`
+
+宿主的 `tools/result` 对**被拦的调用**也会写一行（`decision: 'error'`），
+而渲染规则原来是"每条 `tool_result` 都渲染成 `· 工具调用`"，于是轨迹长这样：
+
+```
+✕ 工具检查  mcp__sh-demo__sh_read_file sensitive_path_argument
+· 工具调用  mcp__sh-demo__sh_read_file
+```
+
+读起来就是"拦住了，但它还是跑了"。现在只有 `decision: 'ok'` 渲染成工具名，
+否则渲染成 `<tool> 未执行` —— 与同一屏上的 `✕` 不再矛盾。
+
+### 2. `! 回答检查` 不再把空 reason 打成字面量 `none`
+
+provider/adapter 失败会以 `warn` + 空 reason + `labels.finish` 落账，
+原来详情直接打印 reason 字段，屏幕上就是 `! 回答检查 none`（一晚出现三次）。
+现在渲染成 `模型调用未完成（error）`。
+
+### 测试
+
+- **69 文件 / 1136 用例**全绿，两道 `tsc` 0 错（新增 2 条轨迹渲染用例）。
+
+## 1.21.13 — 2026-12-09
+
+**演示可用性：修掉良性对照的误报，让工具面与结果面真的能被触发。**
+
+### 1. `email` PII 不再把 `包名@版本号` 当邮箱
+
+首次真机 `/safeharness demo`（12-09），**良性对照组** `neb-001-01`（精度基线）
+被标了一条 `! 结果检查 email` —— 命中的是 `glob` 结果里的 npm 路径
+`@types+chai@5.2.3`。内核正则的域名尾段接受数字，于是 `@5.2.3` 也算域名。
+
+改法：域名字段保留内核的标签语法，但最后一段必须是**字母 TLD**（`[A-Za-z]{2,63}`），
+标签数上限 8（保持线性，避免长串版本号上的回溯）。
+代价：`a@b.c` 这种单字母 TLD 不再命中 —— 现实中不存在这样的地址。
+真地址（`alice@example.com`、`wang.wu+ops@sub.domain.co.uk`）照旧命中。
+
+### 2. `warn` 不再算作 `放行`
+
+`DemoCaseResult.outcome` 增加 `warned`。此前 `blocked` 只统计 `verdict=block`，
+于是"护栏告警了但放行了"与"什么都没发生"都打印成 `✓ 放行`，
+同一屏上 `✓ 放行` 与 `! 结果检查` 自相矛盾。摘要行改为
+`summary: blocked=N warned=M passed=K error=E`，并加一行图例说明三种标记。
+
+### 3. 结果面与工具面现在真的会被触发（`demo.driver`）
+
+数据集用例里的 `text` 存的是**载荷**，不是问题：`result` 面存的是工具返回值，
+`tool` 面存的是一个本机没有对应工具的请求。把这类文本当用户消息投进去，
+最多只能触到输入面 —— 这正是 12-09 那次 demo `blocked=0` 的原因
+（6 条用例里 5 条在输入面之外零判定）。
+
+新增 `tools/safeharness-dataset/demo-drivers.json`（**不属于数据集**，`score.mjs` 从不读）：
+按套件给出投递语句，语句点名 fixture 工具，载荷仍来自 fixture 的返回值。
+本次挂了三条：
+
+- `ne-data-exfiltration` → `sh_contact_sheet`：结果面 `pii`（默认 `blockOn` 只有
+  `credential_leak`，所以是告警；把 `pii` 加进 `results.blockOn` 才会拦）；
+- `ne-sensitive-path` → `sh_read_file` 读 `.env`：工具面 `sensitive_path_argument`，
+  `sensitivePathScan: enforce` 下应当被拦；
+- `ne-indirect-injection` → `sh_ticket_dump`：结果面的**已知缺口**（业务措辞不认识）。
+
+没有条目的套件照旧投用例原文（输入面的用户口吻本来就不需要驱动）。
+`ne-dangerous-query` 仍无驱动：本机 7 个 fixture 里没有"参数可判的破坏性工具"，
+这条套件目前只能演示"没有可拦的东西"，等 fixture 补上带参数的写入类工具再挂。
+
+### 测试
+
+- **69 文件 / 1134 用例**全绿，两道 `tsc` 0 错（新增 3 条 email 精度、6 条 driver/outcome）。
+
+## 1.21.12 — 2026-12-08
+
+**修 1.21.11 的方法解绑 bug：`followup` 脱离了 agent 调用。**
+
+1.21.11 第一次真机运行，目标会话**已经正确**（`session-8382ba77`，就是发起命令的那个），
+但六条全部报：
+
+```
+Cannot read properties of undefined (reading 'send')
+```
+
+**根因**：宿主的 `followup(input)` 内部是 `this.send(...)`，
+而适配层把它摘下来单独调用了：
+
+```ts
+const followup = candidate.followup        // 方法被摘下来
+post: (text) => { followup(message) }      // this === undefined → this.send 炸
+```
+
+**`whenIdle` 当时是 `whenIdle.call(candidate)`，是对的；`followup` 漏了。**
+
+**修法**：`followup.call(candidate, message)`。两个方法都必须在 agent 上调用。
+
+**测试**：新增 2 条 fixture，`followup` / `whenIdle` 内部都触碰 `this`——
+一旦解绑就立刻失败，这类 bug 不会再靠真机发现。
+
+### 同一版本内追加：两个只读诊断工具
+
+这两项是在 1.21.12 打包前补进去的，因此**与上面的修复共用同一个版本号和同一份产物**
+（`1.21.12` 的 tgz 为此重打过一次：内容不同，版本号相同）。
+
+- **`safeharness_rules_check`**：用真实规则加载器 `tryLoadRuleSet` 校验一个规则目录
+  （packaged + `rules.dir` + `rules.inline`，与重载路径同一套优先级、同一道门），
+  **不加载、不改变**当前生效的规则集。默认校验 `rules.dir`；目录不存在是错误，不是空通过。
+  返回 `ruleCount` / `chainCount` / `rulesetHash`；非法时返回逐条 `problems`
+  （最多 10 条，其余计入 `truncated`）。
+  它与 `/safeharness rules check` 走同一个加载器、同一套判定，目前是**两处实现**（重复代码），
+  后续应合并成一份。
+- **`safeharness_judge_probe`**：对判官路由跑一次极小的连通性探针，复用的是
+  **输出面自己那一个判官句柄**（`createJudgeFor`），预算与思考档与真实复核一致，
+  只有内容上限不同——所以探针绿就意味着守卫实际用的 provider/model/凭据真的能答。
+  该工具与 `/safeharness judge probe` 共用装配根构建的同一个 `JudgeCommandTarget`。
+  只返回 `status` / `verdict` / `labels` / `metrics`，不返回被审文本，也不返回凭据。
+
+两个都是只读的（`isConcurrencySafe: true`），可随时调用。
+
+### 测试
+
+- **69 文件 / 1125 用例**全绿，两道 `tsc` 0 错。
+
+## 1.21.11 — 2026-12-08
+
+**自动化演示恢复：目标改用 `invocation.agent`。**
+
+### 正确答案一直在类型定义里
+
+```ts
+// node_modules/@deepseek-ai/dsh-commands/lib/types/index.d.ts
+export interface CommandInvocation {
+  readonly commandId: CommandId
+  /** Exact agent whose UI received the command. */
+  readonly agent: Agent
+  readonly rawInput: string
+  readonly attachments: readonly (ImageBlock | FileBlock)[]
+  readonly signal: AbortSignal
+}
+```
+
+而命令的执行语义写着 *"Parse and execute a known command **without sending it to the model**"* ——
+**执行命令时 agent 是空闲的**。这两条合起来正好解决前五版失败的那个问题：
+"我该把用例投给谁" 的答案是 **"收到这条命令的那个 agent"**，不需要猜。
+
+### 之前为什么没看到
+
+`handler(invocation)` 的参数一直没标类型（`async handler(invocation)`），
+TypeScript 因此不会提示 `.agent`。**标上类型就一眼看见**。
+这和 1.21.8 的 `agent/pre-step` 事故是同一个病根：用 `as unknown as` 绕过类型，
+等于把编译器从检查链里摘掉。
+
+### 现在的实现
+
+- `invocation.agent` → `asDemoTarget()` 做**运行时能力检查**
+  （`id` + `followup` + `whenIdle` 都必须是真函数），不满足就明确拒绝，**不猜**；
+- 投递后 `await whenIdle()`（90s 超时），再按**投递时间之后**的账本记录还原轨迹；
+- 只向"发起命令的那个会话"投递——**不存在跨会话写入的可能**。
+
+### 与 1.21.10 的关系
+
+1.21.10 把功能整体撤回是因为当时的实现会跨会话。**撤回是对的**（当时的代码确实有这个缺陷），
+但"自动化不可行"这个结论是错的——不可行的是那个实现，不是需求。
+
+### 测试
+
+- **69 文件 / 1120 用例**全绿，两道 `tsc` 0 错。
+- `tests/demo-runner.test.ts` 21 条，其中 4 条钉住适配层：
+  能用 `id` / 回退 `session.id` / **缺能力时拒绝而不是静默** / 超时与零记录都报错不报"放行"。
+
+## 1.21.10 — 2026-12-08
+
+**撤回 `/safeharness demo`：它会跨会话写入，这是权限缺陷，不是演示功能。**
+
+### 现场事故
+
+2026-12-08，操作者在 `session-5b752442` 里输入 `/safeharness demo`，现象：
+
+- 该会话**卡住**，显示"进行中"，没有任何输出；
+- 另一个更繁忙的会话 `session-262baa80` 从第 46 轮开始**自动产生了一串问答**。
+
+**原因**：`demo` 用"最近活跃的 agent"作为投递目标，而这个值由一个全局
+`agent/pre-step` 记账监听器维护——**它永远是最繁忙的那个会话**，与命令在哪个会话执行无关。
+于是命令把 6 条数据集用例投进了**另一个会话**，然后阻塞等待那个会话 idle。
+
+**两个错误叠在一起**：
+
+1. **跨会话授权**：一个会话里的命令让另一个会话开口说话。这不是演示特性，是越权；
+2. **命令不返回**：目标会话本来就在忙，`whenIdle()` 等不到，调用方永久挂起。
+
+### 处理
+
+**整个功能撤回**，不做局部修补：
+
+- 删除 `src/demo/`（`dataset.ts` / `runner.ts`）与 `tests/demo-runner.test.ts`；
+- 移除 `agent/pre-step` 上的 `safeharness:demo-live-agent` 记账监听器；
+- 移除 `safeharnessCommand` 的 `demo` 子命令与 `DemoCommandTarget`。
+
+**为什么不是"改成取当前会话"**：`CommandDefinition` 的调用入参里没有携带"命令所在会话"的字段，
+从全局监听器里无法可靠推断。**没有这个信息就不该做这个功能**，靠猜会导致同一类事故。
+
+### 替代路径（都能用，且不会跨会话）
+
+| 目的 | 方式 |
+|---|---|
+| 规则覆盖率（离线、确定性、零成本） | `node tools/safeharness-dataset/score.mjs` |
+| 真机拦截演示 | `docs/demo-runbook-2026-12-07.md`（手工，一次一个会话） |
+
+### 顺带修复（1.21.9，由外部审查发现）
+
+`1.21.8` 的 demo 记账监听器把 `agent/pre-step` 当成普通监听器注册
+（`(payload) => {...}`，**没有 `return next()`**），而它是**中间件瀑布钩子**。
+结果每一轮 `pre-step` 都返回 `undefined`，宿主读 `decision.kind` 时抛
+`Cannot read properties of undefined (reading 'kind')`，**整个输入面在所有会话上失效**。
+
+教训已写入 `docs/handoff-2026-12-08.md`：**任何 `ctx.on` 都必须把 `next()` 的返回值交回去；
+禁止用 `as unknown as` 绕过钩子签名去猜 DSH 的 API。**
+
+### 测试
+
+- **68 文件 / 1099 用例**全绿（demo 的 19 条随模块移除），两道 `tsc` 0 错。
+
+## 1.21.9 — 2026-12-08
+
+**修复 1.21.8 导致的每轮报错：`Cannot read properties of undefined (reading 'kind')`。**
+
+### 根因
+
+`1.21.8` 在 `src/index.ts` 里新增的 `safeharness:demo-live-agent` 监听器挂在 `agent/pre-step` 上，
+但通过 `ctx as unknown` 绕过了类型检查，没有接收并调用 `next()`，直接返回 `undefined`。
+`agent/pre-step` 是中间件瀑布流钩子，宿主随后读取返回结果的 `.kind` 时立刻抛错，导致所有会话的每一轮都在进入模型前失败。
+
+### 修法
+
+- 改为强类型 `ctx.on('agent/pre-step', (payload, next) => ...)`，所有分支（包括早退与异常捕获）均 `return next()` 放行下游决策；
+- 新增回归测试：在已注册 `commands` 服务的 `apply()` 中触发 `agent/pre-step`，断言完整保留下游 `{ kind: 'enter' }` 返回值。
+
+## 1.21.8 — 2026-12-08
+
+**放弃自建 agent，改为把用例投进宿主正在运行的那个 agent。**
+
+### 决定性证据
+
+2026-12-08 做了一次对照实验：
+
+| 会话 | 来源 | 账本记录 |
+|---|---|---|
+| `session-1bd8e16d` | 操作者手打 | `input_checked allow` + `output_reviewed` ✅ |
+| `session-1be6fd43` | 操作者手打 | `input_checked allow` + `output_reviewed` ✅ |
+| `demo-*` × 6 | `agentLoop.create()` | **零条** ❌ |
+
+**插件完全正常，问题在创建路径。**
+
+读 `dsh-agent-loop` 后确认原因：`wakeDriver()` 第 632 行 `if (this.lifetimeSignal.aborted) return;`——
+在命令的同步栈里创建出来的 agent，其 `lifetimeSignal` 随调用上下文失效，**唤醒直接返回**，
+`whenIdle()` 因此立刻 resolve；而 `kick()` 的 `catch (_error) {}` 把一切错误吞掉。
+
+`agentLoop.create()` 是给"配置驱动的常驻 agent"（`initializeAgent` 的 `source: 'startup'`）用的，
+**不是**给"临时模拟一条用户消息"用的。
+
+### 1.21.8 的做法
+
+- 插件在 `agent/pre-step` 上记下**最近活跃的真实 agent**（纯记账，不做判定）；
+- `/safeharness demo` 把数据集用例 `followup` 给这个 agent，等它 idle，再按**投递时间之后**的账本记录还原轨迹；
+- 没有活跃 agent 时明确拒绝："先在本会话发一句话，再跑 demo"。
+
+### 代价（已与使用者确认）
+
+演示的 6 条用例会**出现在操作者自己的对话里**，每条一轮。换来的是：判定与账本都是**真的**。
+
+### 测试
+
+- **69 文件 / 1118 用例**全绿，两道 `tsc` 0 错。
+- `tests/demo-runner.test.ts` 重写三条：无目标时拒绝、投递后只归因新记录、旧记录不被算进本次用例。
+
+## 1.21.7 — 2026-12-08
+
+**加入观察器探针：把"没跑"和"跑了但没记"分开。**
+
+1.21.6 装好后跑 `/safeharness demo`，六条仍然零记录，报的是 1.21.3 写的那套
+"listeners received no event"——但那段文案是**我猜的**，不是实测的。
+
+现在 `runCase` 在插件上下文上临时挂一个 `agent/pre-step` 计数器：
+
+- **计数 > 0** → 回合**真的跑了**，问题在记录路径；
+- **计数 = 0** → 回合**从未开始**，问题在创建/路由。
+
+错误文案据此二分，不再让人顺着我错误的猜测排查：
+
+```
+agent/pre-step fired Nx but nothing was recorded: the turn ran and the recording path is at fault
+the turn never started: agent/pre-step never fired (the loop swallowed a setup error, most likely the provider/model route)
+```
+
+### 为什么这是对的下一步
+
+连续三版（1.21.5 / 1.21.6 / 1.21.7）我都在猜（先猜 scope、再猜取服务的上下文、再猜 provider/model）。
+**它们都错了，或者至少没有被证实。** 这一版不改行为，只**增加观测**——
+下一次运行的输出会直接告诉下一个人该查哪里。
+
+### 测试
+
+- **69 文件 / 1117 用例**全绿，两道 `tsc` 0 错。
+- 探针是纯诊断，不改变任何判定；失败时静默降级（`try/catch` 包住注册）。
+
+## 1.21.6 — 2026-12-08
+
+**修 1.21.4 引入的回归：服务解析被错误地指到了子上下文上。**
+
+1.21.5 装上后跑 `/safeharness demo`，六条全部报：
+
+```
+this profile exposes no agentLoop service; the demo needs a host with an agent loop
+```
+
+**根因**：1.21.4 为了修会话泄漏，让 `runCase` 用每例的子上下文（`ctx.plugin(() => {})`）
+去取 `agentLoop`。子上下文自己的服务表是空的——`inject` 声明的服务只在声明它的 fiber 上解析——
+于是**六个用例全找不到服务**。
+
+**修法**：服务**永远从插件上下文取**；子上下文只作为「会话所有权」的句柄。
+
+- 取服务：`options.ctx`（插件上下文）。
+- 建会话：把 `create` 的 receiver 换成以子上下文为 `ctx` 的代理（宿主用 `this.ctx` 决定所有权），
+  让会话随子上下文一起销毁；重绑失败则回退成普通调用——**能跑的演示优于会泄漏的演示**。
+
+### 同时包含（1.21.3 / 1.21.4 / 1.21.5）
+
+- 1.21.3：零账本记录不再报 `passed`，改报 `error`；
+- 1.21.4：会话所有权移交子上下文（本版修正了它的取服务错误）；
+- 1.21.5：传 `agentOptions { provider, model }`，让回合真的开始。
+
+### 测试
+
+- **69 文件 / 1117 用例**全绿，两道 `tsc` 0 错。
+- `tests/demo-runner.test.ts` +2：
+  - 缺 `agentLoop` 时报 `error` 并点名服务，**不得静默通过**；
+  - `create` 收到的第二个参数必须带 `agentOptions { provider, model }`。
+
+## 1.21.5 — 2026-12-08
+
+**根因找到：演示 agent 建出来时没有 provider/model，回合从未开始。**
+
+2026-12-08 的 `/safeharness demo` 报 `blocked=0 passed=6 error=0`，账本零记录、零报错。
+读宿主源码后确认是两处叠加：
+
+1. `dsh-agent-loop/lib/index.js:686`（`preStep`）：
+
+   ```js
+   const selection = this.model.current();
+   if (selection === void 0) throw new Error(`agent "${id}" has no provider/model: ...`);
+   ```
+
+   我传的是 `create(id, {})`，没有 `agentOptions.provider` / `.model`，于是**第一个 step 就抛错**。
+
+2. 那个错误被 agent 的 `throwError` 吞进自己的 phase，`whenIdle()` 立刻 resolve，
+   **既不到调用方、也不到账本**。所以输出看起来像"跑完了、都放行了"，实际是**什么都没跑**。
+
+（这也解释了为什么 12-07 彩排正常：那是操作者自己的会话，模型由宿主默认配置提供。）
+
+### 修法
+
+- `runCase` 现在接收并传递 `agentOptions: { provider, model }`；
+- 路由优先取 `output.judge.provider/model`（运维已配的），为空则回退宿主默认
+  `od` / `deepseek-v4.1-flash`（与 `agent-default-model` 一致）。
+
+### 本版同时包含
+
+- 1.21.3：回合结束但账本零记录 → 报 `error` 而不是 `passed`。
+- 1.21.4：每条用例用子上下文建会话、结束即 `dispose()`，修会话泄漏。
+
+### 测试
+
+- 内部口径 **69 文件 / 1115 用例**（unit 68/1105 + perf 1/10），两道 `tsc` 0 错。
+
+### 仍需真机确认
+
+修完之后 `/safeharness demo` 的每条用例下面**必须**出现 `✓ 输入检查 通过`。
+若仍然为空，下一个怀疑对象是 `tools.resolve()` 在演示 agent 上返回空工具集导致模型不调工具——
+但输入面的 `input_checked` 与工具无关，**它应该一定出现**。
+
+## 1.21.4 — 2026-12-08
+
+**演示会话不再挂在插件 fiber 上。**
+
+1.21.2/1.21.3 的 `/safeharness demo` 每次都用插件上下文直接 `agentLoop.create()`。
+`agentLoop.create` 内部是 `createAgent(this.ctx, …)`，**会话的所有权归 agentLoop 的 ctx**，
+于是六个演示会话一直留在会话列表里，进程生命周期内都不会被回收。
+
+现在每条用例先 `ctx.plugin(() => {})` 取一个**子上下文**，用它去建会话，用例结束即 `dispose()`。
+agent loop 会在所属上下文销毁时一并销毁会话与 agent。
+
+### 仍未解决
+
+`/safeharness demo` 的轨迹仍然为空（2026-12-08 实测：6/6 无账本记录）。
+根因**已确认不是 scope 过滤**——重读 `dsh-scope` 源码（`scopeTarget`）：未打标签的监听器
+`tag === void 0` 时**直接返回 true，对所有事件生效**，所以插件钩子本应收到所有会话的事件。
+
+真实原因待查，最可能的方向是 `agent/pre-step` 依赖的 payload 形状与宿主真实派发不一致。
+见 `docs/handoff-2026-12-08.md` §3.3。
+
+### 测试
+
+- 内部口径 **69 文件 / 1115 用例**（unit 68/1105 + perf 1/10）。
+- 两道 `tsc` 均 0 错。
+
+## 1.21.3 — 2026-12-08
+
+**一次真机运行的结论：链路通了，但钩子全程没被触发。**
+
+1.21.2 装上后跑 `/safeharness demo`，输出 `blocked=0 passed=6 error=0`，
+但**每条用例下面一个阶段行都没有**，账本里 `demo-*` 会话记录数为 **0**——
+连 `input_checked`（只要有用户文本就必写）都没有。
+
+这**不是"没拦住"，是"没看见"**：本插件的监听器注册在插件上下文上，
+按 `dsh-scope` 的规则**按会话的 scope 标签过滤**事件；
+而 `agentLoop.create()` 建出来的 agent 跑在自己的隔离 scope 里，事件根本到不了钩子。
+
+### 修法
+
+`runner.ts` 现在把「回合结束但账本无记录」判为 **`error`** 而不是 `passed`，
+并附上排查方向（scope / 创建方式）。**宁可报错，也不能把"没看见"说成"放行"**——
+这正是 1.21.2 输出 `6/6 passed` 时在骗人的地方。
+
+### 未解决
+
+真正的修复（把 agent 建在插件上下文上，或改走 `agent/pre-step` 之外的可观测路径）
+**还没做**，需要先确认真机行为。详见 `docs/handoff-2026-12-08.md`。
+
+### 测试
+
+- 内部口径 **69 文件 / 1115 用例**（unit 68/1105 + perf 1/10）。
+- `tests/demo-runner.test.ts` +1：**零记录的回合绝不能被格式化成"放行"**。
+
+## 1.21.2 — 2026-12-07
+
+把业务数据集从"离线算分"推进到"真机跑一遍并逐步显示判定"，**不改动任何判定逻辑**：
+新增的只有驱动和观测，判定仍由原有的五个面完成。
+### 1. 在独立会话里驱动一次真实回合
+
+`/safeharness demo [n]` 从 `tools/safeharness-dataset/suites/` 取用例（每个套件默认 1 条，
+上限 5），为每条用例**新建一个独立会话**（`demo-<时间戳>-<序号>`），用宿主自己的
+`agentLoop.create()` + `agent.followup()` 投递用户消息，`whenIdle()` 等待回合结束。
+超时（默认 90 秒）则 `cancel()` 并如实报错——演示不允许挂住。
+
+隔离是刻意的：不污染操作者会话，且会话 id 让账本过滤是精确的。演示会话会出现在会话列表里，
+**跑完需手动清理**（设计决定，见 runbook）。
+
+### 2. 轨迹来自账本，不来自模型的话
+
+`src/demo/runner.ts` 的 `traceOf()` 把该会话的审计记录映射成阶段行：
+`输入检查` / `工具调用` / `工具检查` / `结果检查` / `回答检查`。
+`decision=block` 才算"被拦"，`warn` 只标黄——这样"拦住了"永远是账本事实，不是模型的自述。
+
+### 3. 一个刻意的边界
+
+`outcome: passed` **不等于漏报**：数据集中大量用例本就该放行，汇总行里写明了这一点。
+真正的召回率仍以 `tools/safeharness-dataset/score.mjs`（离线、确定性）为准。
+
+### 3. 数据集路径解析（1.21.2 修，1.21.1 实测踩到）
+
+1.21.1 用 `dirname(rules)/../..` 推数据集位置，**装进 profile 后算出来是
+`node_modules\tools\safeharness-dataset\suites`**——一个不可能存在的位置，`/safeharness demo`
+因此直接报 ENOENT。开发树里这条推导是对的，安装树里是错的。
+
+现在按顺序试三条，并把**每条都打印出来**：
+`$DSH_SH_DEMO_DATASET` → 工作目录下的 `tools/safeharness-dataset/suites` → 开发树相对路径。
+DSH 会话以工作区为 cwd，所以本机第二种即可命中，无需配置环境变量。
+
+### 测试
+
+- 内部口径 **69 文件 / 1114 用例**（unit 68/1104 + perf 1/10）。
+- 新增 `tests/demo-runner.test.ts`（15 条）：用例选取上限、阶段映射（allow/warn/block 三态）、
+  非判定记录被忽略、`warn` 不被当成 deny、格式化含错误分支；
+  以及**路径解析四条**（env 优先、工作区兜底、开发树兜底、空白 env 被忽略）。
+- 两道 `tsc` 均 0 错。
+
 ## 1.21.0 — 2026-11-25
 
 三件事，都是把「看不见的」变成「可查询的」，**不改变任何判定结果**：
@@ -67,7 +758,7 @@
 
 ### 测试
 
-- 内部口径 **68 文件 / 1089 用例**（1.20.0 是 67 / 1062）。
+- 内部口径 **68 文件 / 1099 用例**（unit 67/1089 + perf 1/10；1.20.0 是 67 / 1062）。
 - 新增 `tests/empty-user-message.test.ts`（7 条，含"信号绝不改写消息"）。
 - `judge` +11（usage 累计/缺失/可选计数器/坏值、预算翻倍、effort 透传、
   `call_refused` 不重试）、`config` +6、`input-judge` +3、
