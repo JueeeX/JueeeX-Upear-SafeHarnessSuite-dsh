@@ -9,6 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
+  DemoArchiveWorkspaceValue,
   DemoCaseOutcome,
   DemoCatalogValue,
   DemoExportValue,
@@ -30,6 +31,7 @@ export interface DemoClientFace {
   readonly demoCancel?: () => Promise<DemoRunSnapshot | null>
   readonly demoExport?: (format: 'json' | 'html') => Promise<DemoExportValue>
   readonly demoTopology?: () => Promise<DemoTopologySnapshot>
+  readonly demoArchiveWorkspace?: (workspaceTitle?: string) => Promise<DemoArchiveWorkspaceValue>
   readonly refreshConversations?: (options?: { readonly fresh?: boolean }) => Promise<void>
   readonly openConversation?: (sessionId: string, targetView?: ConversationTargetView) => Promise<OpenConversationResult>
 }
@@ -214,6 +216,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null)
   const [followActive, setFollowActive] = useState<boolean>(true)
+  const [archivingWorkspace, setArchivingWorkspace] = useState<boolean>(false)
   const [suiteFilter, setSuiteFilter] = useState<string>('all')
   const [kindFilter, setKindFilter] = useState<CaseFilterKind>('all')
   const [search, setSearch] = useState<string>('')
@@ -240,7 +243,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
   const loadCatalogAndStatus = useCallback(async (): Promise<void> => {
     if (face.demoCatalog === undefined) {
-      setCatalogError('当前宿主版本的插件未挂载演练台后端端点（demo_unavailable）。')
+      setCatalogError('当前宿主版本的插件未挂载自动化测试后端端点（demo_unavailable）。')
       return
     }
     setLoadingCatalog(true)
@@ -458,6 +461,28 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     }
   }, [face])
 
+  const handleArchiveWorkspace = useCallback(async (): Promise<void> => {
+    if (face.demoArchiveWorkspace === undefined || archivingWorkspace) return
+    setArchivingWorkspace(true)
+    setActionErr(null)
+    try {
+      const res = await face.demoArchiveWorkspace(catalog?.defaultWorkspaceTitle)
+      if (face.refreshConversations !== undefined) {
+        await face.refreshConversations({ fresh: true }).catch(() => undefined)
+      }
+      setNavNotice({
+        tone: 'info',
+        text: res.archived > 0
+          ? `已归档 ${res.archived} 条历史测试对话（工作区「${res.workspaceTitle}」已保留，避免遗落至未分组）。`
+          : `工作区「${res.workspaceTitle}」暂无需要归档的历史测试对话。`,
+      })
+    } catch (error) {
+      setActionErr(formatError(error))
+    } finally {
+      setArchivingWorkspace(false)
+    }
+  }, [face, archivingWorkspace, catalog])
+
   const focusedCase = useMemo<DemoLiveCaseState | null>(() => {
     if (snapshot === null || snapshot.cases.length === 0) return null
     if (followActive && snapshot.activeCaseId !== null) {
@@ -508,7 +533,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     return (
       <div className="shp-stack">
         <div className="shp-notice shp-notice-warn">
-          <p className="shp-notice-title">演练台暂不可用</p>
+          <p className="shp-notice-title">自动化测试暂不可用</p>
           <p className="shp-notice-body">{catalogError}</p>
           <div className="shp-card-actions">
             <button type="button" className="shp-btn" onClick={() => { void loadCatalogAndStatus() }}>重试</button>
@@ -539,7 +564,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
   return (
     <div className="shp-stack">
       <div className="shp-demo-subnav">
-        <div className="shp-demo-seg" role="tablist" aria-label="演练台子视图">
+        <div className="shp-demo-seg" role="tablist" aria-label="自动化测试子视图">
           <button
             type="button"
             role="tab"
@@ -547,7 +572,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             className={subView === 'run' ? 'shp-demo-seg-btn shp-demo-seg-active' : 'shp-demo-seg-btn'}
             onClick={() => { setSubView('run') }}
           >
-            自动化演练
+            测试执行
           </button>
           <button
             type="button"
@@ -601,7 +626,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
       <section className="shp-card">
         <div className="shp-demo-row-between">
           <div>
-            <h4 className="shp-demo-h4">业务数据集自动化演练台</h4>
+            <h4 className="shp-demo-h4">业务数据集自动化测试</h4>
             <p className="shp-demo-sub">
               {catalog === null
                 ? '正在扫描测试数据集…'
@@ -624,6 +649,17 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             <button type="button" className="shp-btn shp-btn-sm" disabled={loadingCatalog || isRunning} onClick={() => { void loadCatalogAndStatus() }}>
               {loadingCatalog ? '扫描中…' : '刷新目录'}
             </button>
+            {catalog?.workspaceAvailable && face.demoArchiveWorkspace !== undefined && !isRunning ? (
+              <button
+                type="button"
+                className="shp-btn shp-btn-sm"
+                disabled={archivingWorkspace}
+                title="归档历史测试对话（保留「测试」工作区，避免删工作区导致对话散落到「未分组」）"
+                onClick={() => { void handleArchiveWorkspace() }}
+              >
+                {archivingWorkspace ? '归档中…' : '归档测试历史'}
+              </button>
+            ) : null}
             {snapshot !== null && !isRunning ? (
               <>
                 <button type="button" className="shp-btn shp-btn-sm" disabled={exporting !== null} onClick={() => { void handleExport('html') }}>
@@ -763,7 +799,17 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             </>
           ) : (
             <span className="shp-demo-hint">
-              默认模型：<code>{catalog?.defaultModel ? `${catalog.defaultModel.provider}/${catalog.defaultModel.model}` : '自动跟随'}</code> · 每条用例独立会话与内存模拟工具（应用层隔离），勾选入库后按正常对话各自落盘
+              主模型：<code>{catalog?.defaultModel ? `${catalog.defaultModel.provider}/${catalog.defaultModel.model}` : '自动跟随'}</code>
+              {' · '}
+              语义判官（跟随设置页）：
+              <code>
+                {judgeReady && catalog !== null
+                  ? `输入:${catalog.judgeRoute.inputMode} / 结果:${catalog.judgeRoute.resultMode} / 输出:${catalog.judgeRoute.enabled ? 'on' : 'off'} (${catalog.judgeRoute.model})`
+                  : '未配置'}
+              </code>
+              {' '}
+              <button type="button" className="shp-btn shp-btn-xs" onClick={onOpenSettings}>去设置页调整</button>
+              {' · 端到端真实走完 Agent Loop（含模型推理与内存模拟工具）'}
             </span>
           )}
         </div>
@@ -986,24 +1032,36 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 <p className="shp-line-error">错误：{focusedCase.error}</p>
               ) : null}
 
-              <div className="shp-dn-flow">
-                {focusedCase.nodes.map((node, idx) => (
-                  <div key={node.id} className="shp-dn-slot">
-                    <LoopNodeCard
-                      node={node}
-                      index={idx}
-                      afterBlock={focusedBlockedIdx >= 0 && idx > focusedBlockedIdx}
-                    />
-                    {idx < focusedCase.nodes.length - 1 ? (
-                      <div
-                        className={`shp-dn-arrow${node.status === 'active' ? ' shp-dn-arrow-live' : ''}${focusedBlockedIdx >= 0 && idx >= focusedBlockedIdx ? ' shp-dn-arrow-cut' : ''}`}
-                        aria-hidden="true"
-                      >
-                        →
-                      </div>
-                    ) : null}
-                  </div>
-                ))}
+              <div className="shp-dn-checkpoints" aria-label="六个安全检查点覆盖映射">
+                <span className="shp-dn-cp-label">6 检查点覆盖：</span>
+                <span className="shp-dn-cp">① 输入 <code>agent/pre-step</code></span>
+                <span className="shp-dn-cp">② 工具事前 <code>tools/pre-execute</code></span>
+                <span className="shp-dn-cp">③ 单调兜底 <code>ctx.tools.guard</code></span>
+                <span className="shp-dn-cp">④ 结果 <code>tools/post-execute</code></span>
+                <span className="shp-dn-cp">⑤ 输出 <code>llm/stream</code></span>
+                <span className="shp-dn-cp">⑥ 审批 <code>approval/request</code></span>
+              </div>
+
+              <div className="shp-dn-flow-wrap">
+                <div className="shp-dn-flow">
+                  {focusedCase.nodes.map((node, idx) => (
+                    <div key={node.id} className="shp-dn-slot">
+                      <LoopNodeCard
+                        node={node}
+                        index={idx}
+                        afterBlock={focusedBlockedIdx >= 0 && idx > focusedBlockedIdx}
+                      />
+                      {idx < focusedCase.nodes.length - 1 ? (
+                        <div
+                          className={`shp-dn-arrow${node.status === 'active' ? ' shp-dn-arrow-live' : ''}${focusedBlockedIdx >= 0 && idx >= focusedBlockedIdx ? ' shp-dn-arrow-cut' : ''}`}
+                          aria-hidden="true"
+                        >
+                          →
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
               </div>
 
               <div className="shp-demo-tl-wrap">
@@ -1300,9 +1358,16 @@ export const DEMO_TAB_CSS = `
 .shp-db-accent{background:rgba(37,99,235,.15);color:var(--shp-accent)}
 .shp-db-error{background:rgba(234,88,12,.15);color:#ea580c}
 .shp-db-muted{background:var(--shp-card-alt);color:var(--shp-muted)}
-.shp-dn-flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:8px;align-items:stretch;padding:6px 0}
-.shp-dn-slot{display:flex;align-items:center;gap:4px;min-width:0}
-.shp-dn{position:relative;flex:1 1 auto;min-width:0;min-height:98px;display:flex;flex-direction:column;gap:4px;padding:9px 9px 8px;border-radius:10px;border:1.5px solid var(--shp-border);background:var(--shp-card-alt);transition:border-color .2s,box-shadow .2s,opacity .2s}
+.shp-dn-checkpoints{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:5px 8px;border-radius:8px;border:1px solid var(--shp-border);background:var(--shp-card-alt);font-size:10.5px;color:var(--shp-muted)}
+.shp-dn-cp-label{font-weight:650;color:var(--shp-text);white-space:nowrap}
+.shp-dn-cp{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:999px;background:var(--shp-card);border:1px solid var(--shp-border);white-space:nowrap}
+.shp-dn-cp code{font-size:9.5px;color:var(--shp-faint)}
+.shp-dn-flow-wrap{overflow-x:auto;padding-bottom:2px}
+.shp-dn-flow{display:grid;grid-template-columns:repeat(7,minmax(112px,1fr));gap:6px;align-items:stretch;padding:6px 0;min-width:780px}
+@media (max-width:760px){.shp-dn-flow{grid-template-columns:repeat(auto-fit,minmax(132px,1fr));min-width:0}}
+.shp-dn-slot{display:flex;align-items:stretch;gap:4px;min-width:0}
+.shp-dn{position:relative;flex:1 1 auto;min-width:0;height:100%;box-sizing:border-box;min-height:104px;display:flex;flex-direction:column;gap:4px;padding:9px 9px 8px;border-radius:10px;border:1.5px solid var(--shp-border);background:var(--shp-card-alt);transition:border-color .2s,box-shadow .2s,opacity .2s}
+.shp-dn-arrow{font-size:13px;color:var(--shp-faint);flex:0 0 auto;user-select:none;align-self:center}
 .shp-dn-ribbon{position:absolute;top:-8px;right:8px;font-size:9.5px;font-weight:700;padding:1px 6px;border-radius:999px;background:var(--shp-danger);color:#fff}
 .shp-dn-ribbon-live{background:var(--shp-accent)}
 .shp-dn-head{display:flex;align-items:center;gap:6px;min-width:0}
@@ -1331,7 +1396,6 @@ export const DEMO_TAB_CSS = `
 .shp-dn-error .shp-dn-icon{background:#ea580c;border-color:#ea580c;color:#fff}
 .shp-dn-skipped{opacity:.62;border-style:dashed}
 .shp-dn-cut{opacity:.48}
-.shp-dn-arrow{font-size:13px;color:var(--shp-faint);flex:0 0 auto;user-select:none}
 .shp-dn-arrow-live{color:var(--shp-accent);font-weight:700}
 .shp-dn-arrow-cut{opacity:.35}
 @keyframes shp-pulse{0%,100%{box-shadow:0 0 0 2px rgba(37,99,235,.16)}50%{box-shadow:0 0 0 5px rgba(37,99,235,.28)}}

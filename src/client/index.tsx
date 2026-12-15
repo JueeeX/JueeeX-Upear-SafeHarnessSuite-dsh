@@ -42,6 +42,7 @@ import {
   PANEL_STATUS_ENDPOINT,
 } from '../panel/protocol.js'
 import type {
+  DemoArchiveWorkspaceValue,
   DemoCatalogValue,
   DemoExportValue,
   DemoRunSnapshot,
@@ -77,6 +78,12 @@ import type {
 } from '../panel/protocol.js'
 import { SafeHarnessPanel } from './panel.js'
 import { SessionSecurityView, type SessionSecurityViewProps } from './session-security-view.js'
+import {
+  BLOCKED_TURN_NODE_KIND,
+  BlockedTurnNoticeView,
+  safeharnessBlockedDefinition,
+  type BlockedTurnNoticeProps,
+} from './blocked-turn-node.js'
 
 /** Target sub-tab inside DSH's conversation frame when jumping from `演练台` (1.23.0). */
 export type ConversationTargetView = 'chat' | 'trajectory' | 'safeharness'
@@ -181,6 +188,8 @@ export interface PanelFace {
   readonly demoTopology?: () => Promise<DemoTopologySnapshot>
   /** Read SafeHarness 7-node trace for one conversation session (1.23.0). */
   readonly demoSessionTrace?: (sessionId: string) => Promise<DemoSessionTraceValue>
+  /** Archive historical `sh-demo-*` sessions under the demo workspace via native DSH archive (1.24.3). */
+  readonly demoArchiveWorkspace?: (workspaceTitle?: string) => Promise<DemoArchiveWorkspaceValue>
   /** Refresh DSH client sidebar baselines for workspaces and sessions (1.23.0; `fresh` in 1.24.0). */
   readonly refreshConversations?: (options?: { readonly fresh?: boolean }) => Promise<void>
   /** Switch DSH's main canvas to a persisted session and best-effort dismiss the modal (1.23.0). */
@@ -189,6 +198,9 @@ export interface PanelFace {
 
 /** Built-in conversation view tab slot owned by `dsh-client-ui-conversation` (`chat`=0, `trajectory`=10). */
 const CONVERSATION_VIEW_SLOT = 'conversation.view'
+
+/** Built-in keyed chat-node slot owned by `dsh-client-ui-conversation` (1.24.2). */
+const CONVERSATION_CHAT_NODE_SLOT = 'conversation.chat.node'
 
 /** Slot this tab is contributed to (owned by the plugins settings section). */
 const TAB_SLOT = 'settings.plugins.tab'
@@ -325,13 +337,29 @@ interface ClientSessionsLike {
   readonly list?: { readonly getSnapshot?: () => { readonly byId?: Readonly<Record<string, unknown>> } }
 }
 
+interface ClientUiWorkspaceLike {
+  readonly openSession?: (target: string) => void
+}
+
+interface ClientLayoutLike {
+  readonly selectPanel?: (panelId: string | null) => void
+}
+
 interface ClientWorkspacesLike {
   readonly refresh?: () => Promise<unknown>
 }
 
+interface ClientConversationEventsLike {
+  readonly register?: (definition: unknown) => (() => void) | void
+}
+
+interface ClientUiConversationLike {
+  readonly events?: ClientConversationEventsLike
+}
+
 function tabLabelsFor(view: ConversationTargetView): readonly string[] {
   if (view === 'trajectory') return ['轨迹', 'trajectory']
-  if (view === 'safeharness') return ['安全', 'safeharness']
+  if (view === 'safeharness') return ['安全视图', '安全', 'safeharness']
   return ['对话', 'chat']
 }
 
@@ -391,19 +419,25 @@ async function refreshHostLists(ctx: ClientContextLike, fresh = false): Promise<
   }
 }
 
-/** Open a persisted session in DSH's browser shell after ensuring it is listed (1.23.0 / 1.24.0). */
+/** Open a persisted session in DSH's browser shell after ensuring it is listed (1.23.0 / 1.24.0 / 1.24.2). */
 export async function openHostConversation(
   ctx: ClientContextLike,
   sessionId: string,
   targetView: ConversationTargetView = 'chat',
   closeHost?: () => void,
 ): Promise<OpenConversationResult> {
+  const uiWorkspace = resolveClientService<ClientUiWorkspaceLike>(ctx, 'uiWorkspace')
   const sessions = resolveClientService<ClientSessionsLike>(ctx, 'sessions')
-  if (sessions === undefined || typeof sessions.open !== 'function') {
-    return { ok: false, dismissed: false, viewSwitched: false, reason: 'sessions_unavailable' }
+  const layout = resolveClientService<ClientLayoutLike>(ctx, 'layout')
+
+  const openViaUiWorkspace = typeof uiWorkspace?.openSession === 'function'
+  const openViaSessions = typeof sessions?.open === 'function'
+  if (!openViaUiWorkspace && !openViaSessions) {
+    return { ok: false, dismissed: false, viewSwitched: false, reason: 'navigation_unavailable' }
   }
-  const hasSnapshot = typeof sessions.list?.getSnapshot === 'function'
-  const byIdOf = (): Readonly<Record<string, unknown>> => sessions.list?.getSnapshot?.()?.byId ?? {}
+
+  const hasSnapshot = typeof sessions?.list?.getSnapshot === 'function'
+  const byIdOf = (): Readonly<Record<string, unknown>> => sessions?.list?.getSnapshot?.()?.byId ?? {}
   const isKnown = (): boolean => Boolean(byIdOf()[sessionId])
   if (hasSnapshot && !isKnown()) {
     for (const delayMs of [0, 350, 900]) {
@@ -417,7 +451,8 @@ export async function openHostConversation(
     }
   }
   try {
-    sessions.open(sessionId)
+    if (openViaUiWorkspace) uiWorkspace!.openSession!(sessionId)
+    else sessions!.open!(sessionId)
   } catch {
     return { ok: false, dismissed: false, viewSwitched: false, reason: 'open_failed' }
   }
@@ -430,7 +465,20 @@ export async function openHostConversation(
     } catch {
       dismissed = false
     }
-  } else if (typeof document !== 'undefined') {
+  }
+  if (!dismissed && typeof layout?.selectPanel === 'function') {
+    try {
+      layout.selectPanel(null)
+      dismissed = true
+    } catch {
+      dismissed = false
+    }
+  }
+  if (!dismissed && openViaUiWorkspace) {
+    // `uiWorkspace.openSession()` itself selects the Conversation panel in DSH Desktop.
+    dismissed = true
+  }
+  if (!dismissed && typeof document !== 'undefined') {
     const dialogBefore = document.querySelector('[role="dialog"]')
     if (dialogBefore !== null) {
       const esc = () => new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
@@ -491,6 +539,10 @@ export function apply(ctx: ClientContextLike): void {
     demoExport: async (format) => (await call(PANEL_DEMO_ENDPOINT, { op: 'export', format })) as DemoExportValue,
     demoTopology: async () => (await call(PANEL_DEMO_ENDPOINT, { op: 'topology' })) as DemoTopologySnapshot,
     demoSessionTrace: loadSessionTrace,
+    demoArchiveWorkspace: async (workspaceTitle) => (await call(PANEL_DEMO_ENDPOINT, {
+      op: 'archive-workspace',
+      ...(workspaceTitle === undefined ? {} : { workspaceTitle }),
+    })) as DemoArchiveWorkspaceValue,
     refreshConversations: async (options) => { await refreshHostLists(ctx, options?.fresh === true) },
     openConversation: (sessionId, targetView) => openHostConversation(ctx, sessionId, targetView, closeHost),
   })
@@ -524,19 +576,46 @@ export function apply(ctx: ClientContextLike): void {
     locale: 'safeHarness',
   }, ({ view, close }) => (view === 'page' ? <SafeHarnessPanel {...(close === undefined ? face : makeFace(close))} /> : null)))
 
-  // Native 3rd conversation tab (`对话 | 轨迹 | 安全`, 1.23.0), using the exact same
+  // Native 3rd conversation tab (`对话 | 轨迹 | 安全视图`, 1.23.0), using the exact same
   // session-scoped `conversation.view` slot as built-in `dsh-client-ui-trajectory`.
   ctx.slots.inject(CONVERSATION_VIEW_SLOT, () => ctx.slots.register<SessionSecurityViewProps>({
     name: CONVERSATION_VIEW_SLOT,
     id: ROW_ID,
     order: 20,
-    label: () => '安全',
+    label: () => '安全视图',
     inject: (sessionId): SessionSecurityViewProps => ({
       sessionId: typeof sessionId === 'string' ? sessionId : '',
       loadTrace: loadSessionTrace,
       onSwitchToTrajectory: () => clickConversationTab('trajectory'),
     }),
   }, SessionSecurityView))
+
+  // Native Chat-tab refusal card when `agent/pre-step` rejects a turn with no assistant reply (1.24.2).
+  ctx.slots.inject(CONVERSATION_CHAT_NODE_SLOT, () => {
+    const uiConv = resolveClientService<ClientUiConversationLike>(ctx, 'uiConversation')
+    const events = uiConv?.events ?? resolveClientService<ClientConversationEventsLike>(ctx, 'conversationEvents')
+    let disposeEvent: (() => void) | undefined
+    if (typeof events?.register === 'function') {
+      try {
+        const ret = events.register(safeharnessBlockedDefinition)
+        if (typeof ret === 'function') disposeEvent = ret
+      } catch {
+        // Non-fatal: older/minimal hosts may not accept custom event definitions.
+      }
+    }
+    const disposeSlot = ctx.slots.register<BlockedTurnNoticeProps>({
+      name: CONVERSATION_CHAT_NODE_SLOT,
+      key: BLOCKED_TURN_NODE_KIND,
+      inject: (): BlockedTurnNoticeProps => ({
+        onOpenSecurityView: () => clickConversationTab('safeharness'),
+        onOpenTrajectory: () => clickConversationTab('trajectory'),
+      }),
+    }, BlockedTurnNoticeView)
+    return () => {
+      try { disposeSlot() } catch { /* ignore */ }
+      try { disposeEvent?.() } catch { /* ignore */ }
+    }
+  })
 
   // The head control: the host renders the package README (plain Markdown, no
   // raw HTML, no relative links) above the configuration, so the full manual is

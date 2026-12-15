@@ -41,6 +41,7 @@ import type {
   DemoTimelineEntry,
 } from '../demo/observer.js'
 import type {
+  DemoArchiveWorkspaceValue,
   DemoCatalogSuite,
   DemoCatalogValue,
   DemoChainEdge,
@@ -59,6 +60,7 @@ import type {
 } from '../demo/manager.js'
 
 export type {
+  DemoArchiveWorkspaceValue,
   DemoCaseOutcome,
   DemoCatalogSuite,
   DemoCatalogValue,
@@ -216,6 +218,8 @@ export interface PanelRule {
   readonly origin: string
   /** Pattern for a rule; `first → then` summary for a chain. */
   readonly detail: string
+  /** Static operator-facing rule description (never matched content). */
+  readonly reason?: string
   /** Hits inside the current event window (coarse activity, not a verdict). */
   readonly hits: number
 }
@@ -905,7 +909,7 @@ export interface PanelPatrolOk {
 export type PanelPatrolResult = PanelPatrolOk | PanelError
 /** What one `/safeharness/demo` RPC call resolves to. */
 export type PanelDemoResult =
-  | { readonly ok: true; readonly value: DemoCatalogValue | DemoRunSnapshot | DemoExportValue | DemoTopologySnapshot | DemoSessionTraceValue | null }
+  | { readonly ok: true; readonly value: DemoCatalogValue | DemoRunSnapshot | DemoExportValue | DemoTopologySnapshot | DemoSessionTraceValue | DemoArchiveWorkspaceValue | null }
   | PanelError
 
 /** What one panel RPC call resolves to. */

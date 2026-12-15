@@ -133,7 +133,7 @@ describe.skipIf(!built)('lib/client.js', () => {
     expect(unexpected).toEqual([])
   })
 
-  it('materializes into a cordis plugin that registers the workbench on five surfaces', () => {
+  it('materializes into a cordis plugin that registers the workbench on six surfaces', () => {
     const exported = materialize()
     expect(exported.inject).toEqual(['slots'])
     expect(typeof exported.apply).toBe('function')
@@ -144,17 +144,22 @@ describe.skipIf(!built)('lib/client.js', () => {
       'plugins.bundle.config',
       'plugins.row.config',
       'conversation.view',
+      'conversation.chat.node',
       'plugins.detail.actions',
     ])
-    expect(registrations).toHaveLength(5)
+    expect(registrations).toHaveLength(6)
 
-    const [tab, bundle, row, convView, docs] = registrations as [
+    const [tab, bundle, row, convView, chatNode, docs] = registrations as [
+      SlotRegistration,
       SlotRegistration,
       SlotRegistration,
       SlotRegistration,
       SlotRegistration,
       SlotRegistration,
     ]
+    expect(chatNode.options.name).toBe('conversation.chat.node')
+    expect(chatNode.options.key).toBe('safeharness-blocked')
+    expect(typeof chatNode.component).toBe('function')
     expect(tab.options.name).toBe('settings.plugins.tab')
     expect(tab.options.id).toBe('safeharness')
     expect(tab.options.order).toBe(20)
@@ -175,11 +180,11 @@ describe.skipIf(!built)('lib/client.js', () => {
     expect(row.options.locale).toBe('safeHarness')
     expect(typeof row.component).toBe('function')
 
-    // Native 3rd conversation tab (`对话 | 轨迹 | 安全`, 1.23.0).
+    // Native 3rd conversation tab (`对话 | 轨迹 | 安全视图`, 1.23.0).
     expect(convView.options.name).toBe('conversation.view')
     expect(convView.options.id).toBe('safeharness')
     expect(convView.options.order).toBe(20)
-    expect(convView.options.label?.()).toBe('安全')
+    expect(convView.options.label?.()).toBe('安全视图')
     expect(typeof convView.component).toBe('function')
 
     // The head control that opens the manual: a list entry, so it needs an id.

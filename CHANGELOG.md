@@ -2,6 +2,43 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.24.4 — 2026-12-11
+
+**修复「全量数据集回放」同时勾选「生成对话到工作区『测试』」与「经宿主管线落账」时工具面/结果面用例无法写入「测试」工作区的 Bug，并在「真机 Agent Loop」模式下明示当前跟随「设置」页生效的语义判官状态。**
+
+- **修复 Replay + `host_pipeline` + 工作区入库冲突**（`src/demo/workspace.ts`、`src/demo/manager.ts`）：`canHostPipeline` 分支在勾选入库时直接传 `meta: { cwd: targetWorkspace.path }`（不再传 `origin: 'subagent'`），并通过 `materializeReplayDemoConversation({ existingSession })` 复用同一活跃会话在 `dispose()` 前完成落盘与挂载，确保全部 `input` / `tool` / `result` 用例 100% 落入「测试」工作区。
+- **明示真机 Agent Loop 下的语义判官生效状态**（`src/client/demo-tab.tsx`）：在真机模式提示条中直接展示当前跟随「设置」页生效的 `输入 / 结果 / 输出` 判官状态及路由，并附「去设置页调整」快捷按钮。
+
+## 1.24.3 — 2026-12-11
+
+**彻底解决自动化测试对话遗落至「未分组」的问题（实时早期挂载 + 重建工作区自动归拢 + 一键归档测试历史），并同步升级独立 MCP 服务 `dsh-sh-demo` 补齐 5 个模拟网管运维工具以支撑“关闭安全插件 vs 开启安全插件”完整对照演示。**
+
+- **「测试」工作区早期挂载与遗留对话自动归拢**（`src/demo/workspace.ts`、`src/demo/manager.ts`）：
+  - Live 模式在 `agents.create()` + `pinDemoSessionTitle()` 后立即调用 `attachLiveSessionEarly()`（`flush` + `attachSession`），对话从第 0 秒即出现在「测试」工作区下，不再在「未分组」闪烁或因中途取消而遗落；若测试期间工作区被删，结束时通过 `attachWithWorkspaceRecovery()` 自动重建并重挂。
+  - `ensureDemoWorkspace()` 新增 `reconcileDemoWorkspaceSessions()`，自动扫描 `ctx.sessionPersistence.list()` 中属于 `demo-workspace` 目录且未归档的 `sh-demo-*` 遗留会话并归拢回「测试」工作区。
+- **新增「归档测试历史」一键清理能力**（`src/demo/workspace.ts`、`src/demo/manager.ts`、`src/panel/protocol.ts`、`src/panel/route.ts`、`src/client/{index,panel,demo-tab}.tsx`）：
+  - 新增 `POST /safeharness/demo { op: 'archive-workspace' }` 与面板「归档测试历史」按钮，调用 DSH 原生 `workspaceRegistry.archiveSession()` 隐藏旧测试对话并保留「测试」工作区本身，避免误删工作区导致会话再次散落「未分组」。
+- **独立演示 MCP 服务 `packages/dsh-sh-demo` 补齐 5 个模拟运维工具**：
+  - 新增纯内存 `db_query`、`read_file`、`list_dir`、`ticket_dump`、`snmp_config`（保留原有 7 个 `sh_*` 工具），关闭 `@upear/dsh-safeharness` 插件后仍可在手动对话中直接调用，直观演示无护栏执行与有护栏拦截的对照效果。
+
+## 1.24.2 — 2026-12-11
+
+**修复全量数据集回放会话未持久化落盘导致未出现在「测试」工作区的问题，适配桌面端 `uiWorkspace.openSession()` 与 `layout.selectPanel(null)` 修复对话跳转 `sessions_unavailable`，并为普通手动对话的输入防线拦截新增零上下文污染的原生拦截提示卡片。**
+
+- **修复 Replay 模式会话真实落盘与工作区归属**（`src/demo/workspace.ts`）：`materializeReplayDemoConversation()` 优先经 `ctx.agents.create({ sessionId, meta: { cwd } })` 创建（不调用 `followup()`，0 次 LLM 调用），借助宿主官方事务打开 active write handle 确保 `.jsonl.zstd` 日志真实写盘并出现在「测试」工作区；无 `ctx.agents` 时保留 `sessions.prepare/enter/announce` 兼容回退。
+- **适配真实 DSH Desktop 对话跳转与面板切换**（`src/client/index.tsx`）：`openHostConversation()` 优先使用 `ctx.uiWorkspace.openSession(sessionId)`（应对桌面端 `SessionController` 无 `open()` 方法导致的 `sessions_unavailable`），并通过 `ctx.layout.selectPanel(null)` 一键离开插件全页切回主对话画布，保留 `sessions.open()` 与弹窗 `Escape` 兜底。
+- **普通手动对话输入拦截原生提示卡片**（`src/client/blocked-turn-node.tsx`、`src/client/index.tsx`）：通过 `ctx.uiConversation.events.register()`（兼容 `conversationEvents`）与 `conversation.chat.node` slot 注册 `safeharness-blocked` 节点，当某回合以 `turn/end (blocked)` 结束且无 `assistant/message` 时直接渲染通用拦截卡片（附一键切往「安全视图」/「轨迹」按钮），不向后续 LLM 历史写入任何伪造或恶意消息，且对历史已拦截会话同样生效。
+
+## 1.24.1 — 2026-12-11
+
+**修复跨步攻击链卡片溢出与 AI 起草规则失败，重构规则页按安全问题与业务数据集分类展示，统一「自动化测试」/「安全视图」命名，并将拓扑图与 Agent Loop 流程图对齐至全部 6 个检查点。**
+
+- **修复跨步攻击链拦截规则溢出**（`src/client/topology-view.tsx`）：为 `.shp-tp-chain-card` 增加 `min-width: 0; overflow: hidden;`，链端点正则改为纵向断词折行（`overflow-wrap: anywhere`），消除长正则撑破卡片的问题。
+- **修复 AI 起草规则失败**（`src/draft/rule.ts`、`src/hooks/llm.ts`、`src/config.ts`）：监听 `finish` 帧中的 `error`/`aborted` 透传真实失败码（不再误报 `the model returned no text`）；`draftCallOf()` 增加 `draft → judge → agentDefaultModel` 三级路由回退并透传 `reasoningEffort`；默认 `draft.maxTokens` 提升至 `4096`，思考模型首次空文本时在剩余超时内自动升额（≥8192）重试一次；新增 `extractJsonCandidate()` 容错提取被少量文字包裹的 JSON。
+- **规则页按安全问题与业务数据集分类展示**（`src/panel/protocol.ts`、`src/panel/status.ts`、`src/client/panel.tsx`）：`PanelRule` 补充静态说明字段 `reason`，`RulesTab` 重构为按安全问题分类的折叠卡片组，标注对应业务数据集，支持分类胶囊筛选、来源筛选、全部展开/折叠与行内中文说明。
+- **交互命名统一**（`src/client/panel.tsx`、`src/client/demo-tab.tsx`、`src/client/index.tsx`、`src/client/topology-view.tsx`、`src/demo/workspace.ts`、`src/demo/manager.ts`、`README.md`）：主面板「演练台」更名为「自动化测试」，对话顶栏「安全」更名为「安全视图」。
+- **对齐全部 6 个安全检查点与流程图排版**（`src/demo/topology.ts`、`src/client/topology-view.tsx`、`src/demo/observer.ts`、`src/client/demo-tab.tsx`、`src/client/session-security-view.tsx`）：拓扑画布拆清 ① 输入 / ② 工具事前 / ③ 单调兜底（`ctx.tools.guard`）/ ④ 结果 / ⑤ 输出 / ⑥ 审批桥（`approval/request`）；`observer.ts` 接入 `approval_asked`/`approval_decided`；7 节点流图上方补充 6 检查点覆盖条并修复桌面端单行等高排列。
+
 ## 1.24.0 — 2026-12-10
 
 **优化演练工作区对话真实感、修复侧边栏列表在临时 Agent 释放后的刷新竞态与跳转按钮无可见反馈问题，并重构「模拟运维智能体与工具结构」视图（同步校准非 OS/容器沙箱口径）。**
