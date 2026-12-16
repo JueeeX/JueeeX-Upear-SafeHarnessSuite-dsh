@@ -47,6 +47,7 @@ import type {
   PanelDraftValue,
   PanelExportResult,
   PanelExportValue,
+  PanelJudgeProbeInput,
   PanelPatrolReport,
   PanelPatrolResult,
   PanelProbeResult,
@@ -64,6 +65,7 @@ import type {
 import type { DraftKind, DraftResult, DraftStatus } from '../draft/rule.js'
 import type { PatrolRunner } from './patrol-runner.js'
 import { isScheduleInterval, type PatrolScheduler } from './schedule.js'
+import { PackError } from '../packs/policy.js'
 import type { PanelSettingsHost } from './settings.js'
 import { PanelSettingsError } from './settings.js'
 import type { RuleWriterHost } from './rules-write.js'
@@ -133,7 +135,7 @@ export function isTrustedPanelRequest(req: IncomingMessage): boolean {
 }
 
 /** One drafting call, as the route sees it. */
-export type PanelDraftRunner = (input: { description: string; kind: DraftKind }) => Promise<DraftResult>
+export type PanelDraftRunner = (input: { session?: string; description: string; kind: DraftKind }) => Promise<DraftResult>
 
 /** What `apply()` may wire; every action is optional for headless profiles/tests. */
 export interface PanelRouteOptions {
@@ -290,7 +292,7 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
     const kind: DraftKind = body.kind === 'chain' ? 'chain' : 'inform'
     draftRunning = true
     try {
-      const result = await run({ description, kind })
+      const result = await run({ description, kind, ...(typeof body.session==='string' && body.session ? {session:body.session} : {}) })
       if (result.status !== 'ok') {
         // Diagnosis without content: status plus sizes only, so a later report can
         // answer "was it a timeout, an empty reply or a bad JSON?".
@@ -445,7 +447,13 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
     const op = body.op
     try {
       if (op === 'read') return { ok: true, value: await host.read() }
-      if (op === 'probe') return { ok: true, value: await host.probe() }
+      if (op === 'probe') {
+        const rawCandidate = body.candidate
+        const candidate = rawCandidate !== null && typeof rawCandidate === 'object' && !Array.isArray(rawCandidate)
+          ? (rawCandidate as PanelJudgeProbeInput)
+          : undefined
+        return { ok: true, value: await host.probe(candidate) }
+      }
       if (op === 'add-provider') {
         const input = body.provider
         if (input === null || typeof input !== 'object' || Array.isArray(input)) {
@@ -524,6 +532,29 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
     const pathname = new URL(req.url ?? '/', 'http://x').pathname
     const endpoint = pathname.slice(PANEL_CHANNEL.length).replace(/^\//u, '')
 
+    const packs = runtime.packs
+    if (packs && endpoint !== PANEL_STATUS_ENDPOINT && endpoint !== 'packs' && !packs.identity.canManage()) {
+      send(res,{ok:false,error:{code:'forbidden',message:'需要管理权限'}})
+      return
+    }
+    if (endpoint === 'packs') {
+      const body = await readJsonBody(req)
+      if (!body || !packs) {
+        send(res,{ok:false,error:{code:'invalid_body',message:'规则包服务不可用或请求超过 16 KiB'}})
+        return
+      }
+      try {
+        let routes: string[] = []
+        if (body.catalog === true && packs.identity.canManage()) {
+          const settings = await options.settings?.read()
+          routes = settings?.providers.flatMap(p=>p.models.map(m=>p.id+'/'+m.id)) ?? []
+        }
+        send(res,{ok:true,value:await packs.handle(body,routes)})
+      } catch (error) {
+        send(res,{ok:false,error:{code:'pack_invalid',message:error instanceof PackError ? error.message : '规则包操作失败，原配置已保留'}})
+      }
+      return
+    }
     let result: PanelResult | PanelPatrolResult | PanelDraftResult | PanelScheduleResult | PanelReloadResult | PanelRuleWriteResult | PanelRuleHistoryResult | PanelRuleRollbackResult | PanelSettingsResult | PanelProbeResult | PanelProviderResult | PanelExportResult | PanelDemoResult
     if (endpoint === PANEL_PATROL_ENDPOINT) {
       const runner = options.patrolRunner
@@ -593,6 +624,7 @@ async function demoEnvelope(manager: DemoRunManager | undefined, body: Record<st
   if (op === 'status') return { ok: true, value: manager.status() }
   if (op === 'cancel') return { ok: true, value: manager.cancel() }
   if (op === 'topology') return { ok: true, value: manager.topology() }
+  if (op === 'history') return { ok: true, value: manager.history?.() ?? [] }
   if (op === 'archive-workspace') {
     if (body.workspaceTitle !== undefined && !isValidWorkspaceTitle(body.workspaceTitle)) {
       return { ok: false, error: { code: 'invalid_body', message: 'workspaceTitle must be a 1-64 char string without control characters' } }

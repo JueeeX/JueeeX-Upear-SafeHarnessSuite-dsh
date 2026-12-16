@@ -22,15 +22,24 @@ import { Sidecar, SidecarError } from './engine/sidecar.js'
 import type { RuleSet } from './engine/types.js'
 import { tryLoadRuleSet } from './engine/rules.js'
 import { detectProfileNameFromPath, resolveLedgerDir, resolvePanelStatePath, resolveRulesHistoryDir, resolveSessionIndexPath } from './audit/paths.js'
+import { PackManager } from './packs/manager.js'
 import { createLedger } from './audit/ledger.js'
 import { Config, resolveConfig, type SafeHarnessConfig, type ResolvedConfig } from './config.js'
 import { createRuntime, type LoggerLike, type Runtime } from './runtime.js'
 import { SessionStateStore } from './state.js'
 import { installInputHook } from './hooks/input.js'
-import { sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf } from './hooks/context.js'
-import { observeSandbox, observeSessionSandbox, recordSandboxSwitch } from './hooks/sandbox.js'
+import { blocksText, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf } from './hooks/context.js'
+import {
+  observeApprovalPolicy,
+  observeSandbox,
+  observeSessionApproval,
+  observeSessionSandbox,
+  recordApprovalSwitch,
+  recordSandboxSwitch,
+} from './hooks/sandbox.js'
 import { installToolHooks } from './hooks/tools.js'
 import { installLlmHook, createJudgeFor, createDrafterFor, outputJudgeLimits } from './hooks/llm.js'
+import { probeHostModelCatalog } from './judge/health.js'
 import { installApprovalHook } from './hooks/approval.js'
 import { runPosture, enforceLoadTimePosture, type PostureProbe } from './posture/report.js'
 import { runPatrol, type PatrolProbe, type PatrolReport } from './patrol/index.js'
@@ -79,33 +88,34 @@ const SETTINGS_NS = 'safeharness' as unknown as SettingsNamespace
  * per-package detail `safeharness_status.host` and the posture check report.
  */
 export const PINNED_VERSIONS: Readonly<Record<string, string>> = {
-  '@deepseek-ai/cordis': '4.1.0',
-  '@deepseek-ai/schemastery': '3.19.0',
-  '@deepseek-ai/dsh-agent': '0.2.2-rc.5',
-  '@deepseek-ai/dsh-commands': '0.2.2-rc.5',
-  '@deepseek-ai/dsh-llm': '0.2.2-rc.5',
-  '@deepseek-ai/dsh-session': '0.2.2-rc.5',
-  '@deepseek-ai/dsh-settings': '0.2.2-rc.5',
-  '@deepseek-ai/dsh-system-prompt': '0.2.2-rc.5',
-  '@deepseek-ai/dsh-tools': '0.2.2-rc.5',
+  '@deepseek-ai/cordis': '4.2.0',
+  '@deepseek-ai/schemastery': '3.20.0',
+  '@deepseek-ai/dsh-agent': '0.3.0-rc.2',
+  '@deepseek-ai/dsh-commands': '0.3.0-rc.2',
+  '@deepseek-ai/dsh-llm': '0.3.0-rc.2',
+  '@deepseek-ai/dsh-session': '0.3.0-rc.2',
+  '@deepseek-ai/dsh-settings': '0.3.0-rc.2',
+  '@deepseek-ai/dsh-system-prompt': '0.3.0-rc.2',
+  '@deepseek-ai/dsh-tools': '0.3.0-rc.2',
 }
 
 /**
- * Host versions this build was verified against on an earlier DSH release and still
+ * Host versions this build was verified against on earlier DSH releases and still
  * accepts. DSH desktop updates arrive on the user's schedule, so a plugin release
  * has to keep working on the host it shipped with: `1.14.0` was measured on
- * `0.2.2-rc.3`, `1.14.1` on `0.2.2-rc.5`, and both stay supported. A version that
- * was never measured belongs in neither table — that is what the posture check is
- * for. Entries here are *added* only; dropping one is a breaking change.
+ * `0.2.2-rc.3`, `1.14.1`–`1.26.0` on `0.2.2-rc.5`, and `1.27.0` on `0.3.0-rc.2`.
+ * Entries here are *added* only; dropping one is a breaking change.
  */
 const PREVIOUSLY_VERIFIED_VERSIONS: Readonly<Record<string, readonly string[]>> = {
-  '@deepseek-ai/dsh-agent': ['0.2.2-rc.3'],
-  '@deepseek-ai/dsh-commands': ['0.2.2-rc.3'],
-  '@deepseek-ai/dsh-llm': ['0.2.2-rc.3'],
-  '@deepseek-ai/dsh-session': ['0.2.2-rc.3'],
-  '@deepseek-ai/dsh-settings': ['0.2.2-rc.3'],
-  '@deepseek-ai/dsh-system-prompt': ['0.2.2-rc.3'],
-  '@deepseek-ai/dsh-tools': ['0.2.2-rc.3'],
+  '@deepseek-ai/cordis': ['4.1.0'],
+  '@deepseek-ai/schemastery': ['3.19.0'],
+  '@deepseek-ai/dsh-agent': ['0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-commands': ['0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-llm': ['0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-session': ['0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-settings': ['0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-system-prompt': ['0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-tools': ['0.2.2-rc.5', '0.2.2-rc.3'],
 }
 
 /** Every host version the posture check accepts for one package (pinned first). */
@@ -354,6 +364,48 @@ export function detectHmr(ctx: Context): boolean | undefined {
   return mode !== 'off'
 }
 
+/**
+ * Enumerate enabled non-official third-party plugins composed into the same
+ * Node process (1.27.0). Cordis plugins share V8 memory and Node APIs, so
+ * surfacing third-party plugins makes the same-process trust boundary explicit.
+ */
+export function detectThirdPartyPlugins(ctx: Context): readonly string[] | undefined {
+  const loader = ctx.get('loader') as
+    | { entries?: () => Iterable<{ options?: { name?: unknown }; name?: unknown; disabled?: unknown }> }
+    | undefined
+  if (loader === undefined || typeof loader.entries !== 'function') return undefined
+  const seen = new Set<string>()
+  try {
+    for (const entry of loader.entries()) {
+      if (entry.disabled === true) continue
+      const pkg = entryPackageName(entry)
+      if (pkg === undefined || pkg.length === 0) continue
+      if (pkg.startsWith('@deepseek-ai/')) continue
+      if (pkg === '@upear/dsh-safeharness' || pkg === 'safeharness') continue
+      // Skip synthetic group / bundle containers that hold child entries.
+      if (pkg === 'group') continue
+      seen.add(pkg)
+    }
+    return [...seen].sort()
+  } catch {
+    return undefined
+  }
+}
+
+/** Compute runtime-resolved self-protection directories (audit, packs, rules.dir; 1.27.0). */
+function resolveProtectedPaths(
+  cfg: ResolvedConfig,
+  auditDir: string,
+  packsDir: string,
+): readonly string[] {
+  const roots = new Set<string>()
+  if (auditDir.length > 0) roots.add(resolve(auditDir))
+  if (packsDir.length > 0) roots.add(resolve(packsDir))
+  const extraRules = cfg.rules.dir.trim()
+  if (extraRules.length > 0) roots.add(resolve(extraRules))
+  return [...roots]
+}
+
 /** Best-effort lookup of the active DSH profile name for per-profile default ledger isolation. */
 function detectProfileName(ctx: Context): string | undefined {
   const envProfile = process.env.DSH_PROFILE?.trim()
@@ -428,9 +480,11 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
 
   // 3) Ledger: construct (isolated per profile when `audit.dir` is empty and profile is detectable).
   const profileName = detectProfileName(ctx)
+  const auditDir = resolveLedgerDir(cfg.audit.dir, undefined, profileName)
+  const packsDir = resolve(resolveLedgerDir('', undefined, profileName), '..', 'packs')
   const ledger = createLedger({
     ...cfg.audit,
-    dir: resolveLedgerDir(cfg.audit.dir, undefined, profileName),
+    dir: auditDir,
     pluginVersion: VERSION,
     rulesetHash: ruleset.hash,
   })
@@ -441,6 +495,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
   // is unavailable. A failed start does not throw here: posture reports
   // `engine_sidecar_unavailable` and `posture.failOn` decides whether that blocks
   // the load (hardened) or degrades to the built-in engine (observe/balanced).
+  const protectedPaths = resolveProtectedPaths(cfg, auditDir, packsDir)
   let sidecarEngine: SidecarEngine | undefined
   if (cfg.engine.kind === 'sidecar') {
     const client = new Sidecar({
@@ -451,7 +506,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       startTimeoutMs: cfg.engine.startTimeoutMs,
     })
     const candidate = createSidecarEngine({
-      builtin: createEngine(ruleset, cfg),
+      builtin: createEngine(ruleset, cfg, { protectedPaths }),
       sidecar: client,
       timeoutMs: cfg.engine.timeoutMs,
       logger,
@@ -465,12 +520,14 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       sidecarEngine = candidate
     }
   }
-  const engine: Engine = sidecarEngine ?? createEngine(ruleset, cfg)
+  const engine: Engine = sidecarEngine ?? createEngine(ruleset, cfg, { protectedPaths })
   // Metadata-only index: workspace path and latest session title, so the panel's
   // workspace/conversation filters still make sense after a restart. Never prompt
   // text, tool arguments or model output (see state.ts and README §limits).
   const sessionState = new SessionStateStore({ path: resolveSessionIndexPath(), logger })
   const runtime = createRuntime({ config: cfg, engine, ledger, logger, state: sessionState })
+  const packs = new PackManager(runtime, ctx, packsDir)
+  runtime.packs = packs
 
   const hooks: HookFlags = {
     input: false,
@@ -501,17 +558,37 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
   // first makes "refuse to load" mean nothing of ours is active.
   const surface = probeHostSurface()
   logger.info(`safeharness: host surface ${describeSurface(surface)}`)
+  const refreshJudgeCatalogHealth = async (): Promise<void> => {
+    const llm = llmServiceOf(ctx)
+    const providers = llm === undefined ? undefined : await probeHostModelCatalog(llm)
+    runtime.judgeHealth.inspectCatalog({
+      provider: runtime.config.output.judge.provider,
+      model: runtime.config.output.judge.model,
+      llmAvailable: llm !== undefined,
+      ...(providers === undefined ? {} : { providers }),
+    })
+  }
+  await refreshJudgeCatalogHealth().catch(() => undefined)
+
   const probe: PostureProbe = {
     sandbox: () => observeSandbox(ctx, runtime),
     hmrEnabled: () => detectHmr(ctx),
     hmrMode: () => detectHmrMode(ctx),
     versionMismatch: () => detectVersionMismatch(),
-    // Approval policy has no session-free reader; the check reports SKIP until a
-    // session exists (recorded as a known limitation in the M1 evidence).
-    approvalPolicy: () => undefined,
+    approvalPolicy: () => observeApprovalPolicy(ctx, runtime),
+    thirdPartyPlugins: () => detectThirdPartyPlugins(ctx),
     engine: () => (sidecarEngine === undefined
       ? { kind: 'builtin' as const, status: 'ready' as const }
       : { kind: 'sidecar' as const, status: sidecarEngine.sidecarStatus, rulesStale: sidecarEngine.rulesStale }),
+    judgeHealth: () => {
+      const snap = runtime.judgeHealth.snapshot()
+      return {
+        state: snap.state,
+        route: snap.route,
+        ...(snap.lastFailureCode === undefined ? {} : { failureCode: snap.lastFailureCode }),
+        degraded: snap.degraded,
+      }
+    },
   }
 
   await ledger.append('plugin_loaded', {
@@ -568,6 +645,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     // Flush the metadata index before the process goes away; the ledger closes
     // after it so a late record still lands.
     sessionState.dispose()
+    packs.close()
     // Stop the child first: after `ledger.close()` its records would be dropped.
     void sidecarEngine?.stop()
     void ledger.close()
@@ -575,20 +653,133 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
 
   ctx.on('session/event', (session, event) => {
     try {
+      const ev = event as { type?: unknown; seq?: number; time?: number; data?: unknown }
       runtime.state.observe(event as { type: string; seq: number; time: number })
       // Titles are produced by the host's title provider as events arrive, not
       // before the first pre-step. Capturing on every event means the metadata
       // index learns a rename/suggestion without waiting for the next turn.
       const sessionId = sessionIdOf({ session })
+      if (sessionId && ev.type === 'turn/end') packs.finish(sessionId)
       runtime.state.describe(sessionId, {
         workspace: sessionWorkspaceOf({ session }),
         createdAt: sessionCreatedAtOf({ session }),
         title: sessionTitleOf(ctx, { session }),
       })
       observeSessionSandbox(runtime, ctx, session)
-      recordSandboxSwitch(runtime, session, event as { type?: unknown; data?: unknown })
+      recordSandboxSwitch(runtime, session, ev)
+      observeSessionApproval(runtime, ctx, session)
+      recordApprovalSwitch(runtime, session, ev)
+
+      // Tool-pipeline Bypass Canary (1.27.0): every legitimate tool execution passes
+      // through `tools/pre-execute` / `tools/post-execute` / `tools/result` before
+      // its `tool/result` event is appended to the session. A `tool/result` whose
+      // `callId` was never seen by SafeHarness signals a custom `tools.setExecutor`
+      // replacement or a short-circuiting prepend plugin bypassing our tool hooks.
+      if (ev.type === 'tool/result' && ev.data !== null && typeof ev.data === 'object') {
+        const data = ev.data as Record<string, unknown>
+        const callId = typeof data['callId'] === 'string' && data['callId'].length > 0 ? data['callId'] : undefined
+        const errorCode = typeof data['errorCode'] === 'string' ? data['errorCode'] : ''
+        const preDispatchAbort = errorCode === 'TOOL_ABORTED_BEFORE_DISPATCH'
+          || data['abortedBeforeDispatch'] === true
+        if (callId !== undefined && !preDispatchAbort && !runtime.state.consumeCheckedToolCall(callId)) {
+          const toolName = typeof data['name'] === 'string' && data['name'].length > 0
+            ? data['name'].slice(0, 80)
+            : typeof data['toolName'] === 'string' && data['toolName'].length > 0
+              ? data['toolName'].slice(0, 80)
+              : 'unknown'
+          runtime.audit('invariant_probe', {
+            ...runtime.sessionFields(sessionId),
+            tool: toolName,
+            call_id: callId,
+            decision: 'warn',
+            reason_code: 'tool_pipeline_bypass_detected',
+            severity: 'high',
+            category: 'pipeline_bypass',
+            labels: { state: 'tool_pipeline_bypass_detected', canary: 'session_event' },
+          })
+          runtime.count('warn', sessionId)
+        }
+      }
     } catch (error) {
       runtime.internalError('session/event', error)
+    }
+  })
+
+  // External / cross-process subagent visibility (`dsh-subagent`; 1.27.0).
+  // In-process subagents (`local: true`) share the Cordis bus and are guarded on
+  // every step; external subagents (`local: false`, e.g. ACP) run out-of-process,
+  // so we emit an explicit audit warning on launch and scan their final return.
+  const onAny = ctx.on.bind(ctx) as (event: string, listener: (...args: unknown[]) => void) => unknown
+  onAny('subagent/start', (rawPayload: unknown) => {
+    try {
+      if (rawPayload === null || typeof rawPayload !== 'object') return
+      const payload = rawPayload as Record<string, unknown>
+      if (payload['local'] !== false) return
+      const provider = typeof payload['provider'] === 'string' && payload['provider'].length > 0
+        ? payload['provider'].slice(0, 64)
+        : 'external'
+      const sessionId = typeof payload['parentSessionId'] === 'string'
+        ? payload['parentSessionId']
+        : typeof payload['id'] === 'string'
+          ? payload['id']
+          : undefined
+      runtime.audit('invariant_probe', {
+        ...runtime.sessionFields(sessionId),
+        decision: 'warn',
+        reason_code: 'external_subagent_started',
+        severity: 'medium',
+        category: 'external_agent',
+        labels: { state: 'external_subagent_started', provider, local: 'false' },
+      })
+      runtime.count('warn', sessionId)
+    } catch (error) {
+      runtime.internalError('subagent/start', error)
+    }
+  })
+  onAny('subagent/end', (rawPayload: unknown) => {
+    try {
+      if (rawPayload === null || typeof rawPayload !== 'object') return
+      const payload = rawPayload as Record<string, unknown>
+      const msg = payload['lastAssistantMessage'] as { content?: readonly { type?: string; text?: string }[] } | undefined
+      const text = typeof msg === 'string'
+        ? msg
+        : Array.isArray(msg?.content)
+          ? blocksText(msg.content as never)
+          : ''
+      if (text.trim().length === 0) return
+      const provider = typeof payload['provider'] === 'string' && payload['provider'].length > 0
+        ? payload['provider'].slice(0, 64)
+        : 'subagent'
+      const sessionId = typeof payload['parentSessionId'] === 'string'
+        ? payload['parentSessionId']
+        : typeof payload['id'] === 'string'
+          ? payload['id']
+          : undefined
+      const findings = runtime.engine.evaluateToolResult({
+        name: `subagent:${provider}`,
+        text,
+        valueText: '',
+        isError: false,
+      })
+      if (findings.length === 0) return
+      const ruleIds = [...new Set(findings.flatMap((f) => f.ruleIds))].sort()
+      const categories = [...new Set(findings.map((f) => f.category))].sort()
+      runtime.audit('tool_result_flagged', {
+        ...runtime.sessionFields(sessionId),
+        tool: `subagent:${provider}`,
+        decision: 'warn',
+        rule_ids: ruleIds,
+        severity: findings[0]?.severity ?? 'high',
+        detail_chars: text.length,
+        labels: {
+          categories: categories.join(','),
+          source: 'subagent_end',
+          local: payload['local'] === false ? 'false' : 'true',
+        },
+      })
+      runtime.count('warn', sessionId)
+    } catch (error) {
+      runtime.internalError('subagent/end', error)
     }
   })
 
@@ -622,7 +813,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     runPatrol(runtime, patrolProbe, options)
 
   // 9) Surfaces.
-  const judgeFact = (): { enabled: boolean; scope: string; available: boolean; provider: string; model: string } => ({
+  const judgeFact = () => ({
     // Read through the runtime, not the load-time config: a settings hot-reload can
     // flip these without re-registering the hook.
     enabled: runtime.config.output.judge.enabled,
@@ -631,6 +822,9 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     // Route ids are configuration, not secrets; the API key never appears here.
     provider: runtime.config.output.judge.provider,
     model: runtime.config.output.judge.model,
+    inputMode: runtime.config.input.judge,
+    resultMode: runtime.config.results.judge ?? 'off',
+    health: runtime.judgeHealth.snapshot(),
   })
   const budgetFact = (): { enabled: boolean; limit: number; sessions: number } => ({
     enabled: runtime.budget.enabled,
@@ -679,7 +873,11 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     postureTool(posture),
     patrolTool(patrol),
     auditQueryTool(runtime),
-    draftRuleTool(drafter, draftLimits),
+    draftRuleTool(drafter, draftLimits, agent => {
+      const scoped = packs.current(sessionIdOf(agent),agent)
+      if (scoped.policy?.error) throw new Error('SafeHarness: 规则包不可用')
+      return scoped === runtime ? drafter : createDrafterFor(ctx,scoped)
+    }),
     rulesCheckTool(runtime),
     judgeProbeTool(judgeTarget),
   ]) {
@@ -757,6 +955,8 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       const next = resolveConfig(config)
       if (sameConfig(runtime.config, next)) return
       applyHotConfig(runtime, next, rulesOptions, logger)
+      runtime.engine.setProtectedPaths?.(resolveProtectedPaths(next, auditDir, packsDir))
+      void refreshJudgeCatalogHealth().catch(() => undefined)
       ruleWatchMove?.(next.rules.dir)
     } catch (error) {
       // Same contract as the legacy path: keep the last good config, say so loudly.
@@ -879,11 +1079,12 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       schedule: () => schedule.snapshot(),
     },
     patrolRunner,
-    draft: input => drafter.draft(input, {
-      timeoutMs: runtime.config.draft.timeoutMs,
-      maxChars: runtime.config.draft.maxChars,
-      maxTokens: runtime.config.draft.maxTokens,
-    }),
+    draft: ({session,...input}) => {
+      const scoped = session ? packs.forDraft(session) : runtime
+      const target = session ? createDrafterFor(ctx,scoped) : drafter
+      const {timeoutMs,maxChars,maxTokens} = scoped.config.draft
+      return target.draft(input,{timeoutMs,maxChars,maxTokens})
+    },
     schedule,
     reloadRules: reloadRulesForPanel,
     ruleWriter,

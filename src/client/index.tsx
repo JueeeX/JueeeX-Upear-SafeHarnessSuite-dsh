@@ -55,6 +55,7 @@ import type {
   PanelExportResult,
   PanelExportValue,
   PanelJudgeProbe,
+  PanelJudgeProbeInput,
   PanelPatrolReport,
   PanelPatrolResult,
   PanelPayload,
@@ -139,12 +140,13 @@ export interface ClientContextLike {
 
 /** What the registration injects into the component. */
 export interface PanelFace {
+  readonly packs?: import('../packs/types.js').PackCall
   /** Read one fresh payload from the Host. */
   readonly load: () => Promise<PanelPayload>
   /** Run one patrol on the Host (POST; the Host enforces single-flight + cooldown). */
   readonly patrol: () => Promise<PanelPatrolReport>
   /** Ask the drafting route for one candidate rule (never applied). */
-  readonly draft: (input: { readonly description: string; readonly kind: 'inform' | 'chain' }) => Promise<PanelDraftValue>
+  readonly draft: (input: { readonly session?: string; readonly description: string; readonly kind: 'inform' | 'chain' }) => Promise<PanelDraftValue>
   /** Arm/disarm the optional patrol timer. */
   readonly schedule: (input: { readonly enabled: boolean; readonly intervalMinutes: number | null }) => Promise<PanelSchedule>
   /** Re-read the rule directory without restarting the host. */
@@ -170,8 +172,8 @@ export interface PanelFace {
   readonly addProvider: (input: PanelProviderInput) => Promise<PanelProviderAdded>
   /** Remove one route this panel added. */
   readonly deleteProvider: (id: string) => Promise<PanelProviderAdded>
-  /** Probe the judge route once; returns status and timing only, never the reply. */
-  readonly probeJudge: () => Promise<PanelJudgeProbe>
+  /** Probe the judge route (or an unsaved draft candidate) once; returns status and timing only. */
+  readonly probeJudge: (candidate?: PanelJudgeProbeInput) => Promise<PanelJudgeProbe>
   /** Bounded NDJSON slice of the already-redacted ledger. */
   readonly exportLedger: (limit?: number) => Promise<PanelExportValue>
   /** Read business-dataset catalog and policy readiness for the「演练台」tab (1.22.0). */
@@ -514,7 +516,9 @@ export function apply(ctx: ClientContextLike): void {
   const loadSessionTrace = async (sessionId: string): Promise<DemoSessionTraceValue> =>
     (await call(PANEL_DEMO_ENDPOINT, { op: 'session-trace', sessionId })) as DemoSessionTraceValue
 
+  const packs: import('../packs/types.js').PackCall = async body => await call('packs',body) as import('../packs/types.js').PackView
   const makeFace = (closeHost?: () => void): PanelFace => ({
+    packs,
     load: async () => (await call(PANEL_STATUS_ENDPOINT)) as PanelPayload,
     patrol: async () => (await call(PANEL_PATROL_ENDPOINT)) as PanelPatrolReport,
     draft: async (input) => (await call(PANEL_DRAFT_ENDPOINT, input)) as PanelDraftValue,
@@ -530,7 +534,10 @@ export function apply(ctx: ClientContextLike): void {
     saveSettings: async (patch) => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'save', patch })) as PanelSettingsValue,
     addProvider: async (input: PanelProviderInput) => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'add-provider', provider: input })) as PanelProviderAdded,
     deleteProvider: async (id) => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'delete-provider', id })) as PanelProviderAdded,
-    probeJudge: async () => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'probe' })) as PanelJudgeProbe,
+    probeJudge: async (candidate?: PanelJudgeProbeInput) => (await call(
+      PANEL_SETTINGS_ENDPOINT,
+      candidate === undefined ? { op: 'probe' } : { op: 'probe', candidate },
+    )) as PanelJudgeProbe,
     exportLedger: async (limit) => (await call(PANEL_EXPORT_ENDPOINT, limit === undefined ? {} : { limit })) as PanelExportValue,
     demoCatalog: async () => (await call(PANEL_DEMO_ENDPOINT, { op: 'catalog' })) as DemoCatalogValue,
     demoStart: async (input) => (await call(PANEL_DEMO_ENDPOINT, { op: 'start', ...input })) as DemoRunSnapshot,
@@ -586,6 +593,7 @@ export function apply(ctx: ClientContextLike): void {
     inject: (sessionId): SessionSecurityViewProps => ({
       sessionId: typeof sessionId === 'string' ? sessionId : '',
       loadTrace: loadSessionTrace,
+      packs,
       onSwitchToTrajectory: () => clickConversationTab('trajectory'),
     }),
   }, SessionSecurityView))

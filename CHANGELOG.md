@@ -2,6 +2,57 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.27.0 — 2026-12-16
+
+**全面修复 P0 安全漏洞并覆盖 DSH 宿主可纳管的全部间接输入、工具投毒、子智能体继承与插件边界盲区，同时原生适配 DSH `0.3.0-rc.2`。**
+
+- **流式凭据脱敏与思考流 P0 修复**（`src/engine/tool.ts`、`src/hooks/llm.ts`）：
+  - 重写流式输出凭据滑窗脱敏 `redactCredentialWindow()`：等待缓冲累积至 `2 × tailChars` 后对完整窗口扫描并保留右边界 16 字符防截断保护，修复长回复逐 chunk 切碎导致凭据漏脱敏的 P0 缺陷，同时新增 AWS Access Key、GitHub PAT、Slack Token 与带明文密码的 DB/Broker 连接 URI 检测。
+  - 修复 `reasoning-delta` 缺少 `block-start` 时默认 `kind` 误标为 `'text'` 导致思考尾段混入正文的 Bug；修复 `enforce-buffer` 降级流与正常回放分支漏走凭据/思考流脱敏的问题。
+- **敏感路径、Shell 高危命令、SQL 外传与可配置结构化表规则**（`src/engine/{sensitive-path,shell,sql,rules,tool,types}.ts`、`src/config.ts`）：
+  - 修复 `pathTokens()` 因 `\n`/`\r`/`\t` 或超长命令行直接返回空数组导致多行命令绕过敏感路径检测的问题；新增 `self_protection` 分类自动保护 `~/.dsh/` 配置/规则/账本/规则包目录。
+  - 新增 `src/engine/shell.ts`（`tools.shellScan`，`observe` 为 `warn`、`balanced`/`hardened` 为 `enforce`）：覆盖 `curl/wget | sh`、反连 Shell、环境变量全量导出、`base64 | sh`、PowerShell `IEX`/`-EncodedCommand` 与 crontab/自启持久化；新增工作区内局部脚本静态预检 `tools.scriptPrecheck`（默认 `warn`，严格 realpath 限域 ≤64 KiB）。
+  - 扩充 `inspectSql()` 覆盖 SQLite `ATTACH DATABASE` 与 PostgreSQL `COPY ... TO/FROM PROGRAM`；将结构化敏感表检测通用化为支持 YAML `structured_tables` 规则块；扩展内置标签表（`cordis_*`、`workflow*`、`subagent*`/`spawn*`/`fork*`、`*acp*`/`*codex*`）与保守 JSON Schema 参数键标签推断；在 `hardened` 预设与新增「动态插件与代理管控包」模板中为 `cordis_run` 启用审批要求。
+- **显式技能、技能目录、中继消息与多模态附件盲区覆盖**（`src/hooks/{context,input}.ts`）：
+  - `agent/pre-step` 升级为双阶段扫描：Phase 1 在 `next()` 前扫描多模态附件（`input.multimodalPolicy` 默认 `observe`，文件附件名走敏感路径校验）及入站 `subagent-report` / `subagent-settled` / `goal` / 第三方 `plugin` 中继消息（`enforce` 下就地安全隔离，不杀父会话）；Phase 2 在 `await next()` 后差量扫描下游新增的显式 `/skill`（`skill-invocation`，`enforce` 命中 critical/高置信凭据即拒步，high/medium 送语义判官复核）、`skill-catalog`（仅脱敏中毒技能行，保留 `source.entries` 防止目录重发死循环）及非白名单 `plugin` 注入消息。
+- **LLM 前置工具描述投毒拦截、单调 `tools.guard` 加固与 `post-execute` 终审权**（`src/hooks/{llm,tools,context}.ts`）：
+  - 修复 `toolViewOf()` 传参缺失 `exec.agent` 导致作用域私有工具/子智能体工具漏扫的问题，并扩展 `scanToolDescriptor()` 覆盖 JSON Schema 参数描述；在 `llm/stream` 进模型前扫描 `options.tools`（`enforce` 直接拒发，杜绝模型看到投毒描述）。
+  - 扩展不可绕过的同步 `ctx.tools.guard` 覆盖 `denyTags`、`descriptorScan: enforce`、`inspectSql`、`sensitivePathScan: enforce`、`shellScan: enforce` 与 `argSchemas`，并对绕过 `tools/pre-execute` 的拦截写入 `pre_execute_bypassed: true` 告警。
+  - `tools/post-execute` 启用 `{ prepend: true }`，改为扫描 `await next()` 后的有效 `content`/`value` 与 `additionalContexts`，防止后加载插件覆写放行或夹带投毒上下文。
+- **规则包继承、无会话辅助 LLM 与统一预算**（`src/packs/{manager,policy}.ts`、`src/budget.ts`、`src/hooks/llm.ts`）：
+  - 子智能体沿 `parentSession` 链单调继承父会话场景包、禁用/审批工具与更紧预算上限；支持 `bindings.agents['*']` 通配兜底；无 `sessionId` 辅助 `ctx.llm.stream()` 先经 `ctx.agents.currentInitiator()` 归属，真正无会话调用走 `packs.forAuxiliaryLlm()` 不再误杀；修复 `PackManager` 工具枚举为 `definitions()`/`schemas()`；作用域规则包共享 `root.budget` 计数器避免重载清零。
+- **审批实测探针、旁路金丝雀、外部子智能体监控、第三方插件可见性与 DSH `0.3.0-rc.2` 适配**（`src/hooks/sandbox.ts`、`src/state.ts`、`src/posture/{checks,report}.ts`、`src/index.ts`、`src/audit/ledger.ts`）：
+  - 落地逐会话 `approvalPolicy` 探测与 `approval/policy` 实时事件监听（`approval_never` 不再恒 SKIP），`tool_asked` 标注 `host_will_auto_reject`；新增 `session/event` 工具管线旁路金丝雀（`tool_pipeline_bypass_detected`）、`subagent/start`/`end` 外部跨进程子智能体监控与 `third_party_plugins` 姿态项；账本跨进程文件锁升级为异步非阻塞退避；更新 `PINNED_VERSIONS` 至 DSH `0.3.0-rc.2`（`cordis 4.2.0`、`schemastery 3.20.0`）并兼容 `0.2.2-rc.5` / `0.2.2-rc.3`。
+
+## 1.26.0 — 2026-12-16
+
+**全面升级语义评审可靠性与风险分级降级、强制高置信凭据结果保护、严格演练工具隔离与可信统计口径，并修复 Replay Session v4 落盘与演练会话/工具调用关联。**
+
+- **语义评审健康管理与风险分级降级**（`src/judge/health.ts`、`src/judge/policy.ts`、`src/hooks/{input,tools,llm}.ts`、`src/panel/{settings,route,protocol}.ts`、`src/posture/checks.ts`、`src/index.ts`）：
+  - 新增路由级健康追踪 `JudgeHealthTracker`，区分未配置、待验证、健康、模型不存在（`UNKNOWN_MODEL`）、超时、响应异常与服务不可用；宿主无法枚举模型目录时保持 `unverified` 而非误报失效；配置/路由变更即时失效旧缓存；降级提示按会话去重并在恢复后自动清除。
+  - 设置页「测试连接」支持直接探测未保存的草稿候选路由（`op: 'probe', candidate`），绝不未经授权自动切换模型或供应商。
+  - 统一输入、工具结果与输出面的评审故障分级保护：明确禁止项立即拦截；高风险结构规则命中在评审故障时暂停/阻断而非静默降级放行；普通低风险查询保持静态检查并降级放行；已配置严格 `judgeFailClosed` / `hardened` 策略维持原严格语义。
+  - 姿态自检新增失效评审路由告警与 `approval: never` 同 `tools.askTools` 冲突检测。
+- **高置信凭据强制结果保护与商务合同明细精准检出**（`src/engine/tool.ts`、`src/judge/policy.ts`、`src/packs/policy.ts`）：
+  - `results.mode: enforce` 下对高置信凭据形态（API Key / Bearer / PEM 私钥 / 赋值 / 设备 CLI 口令 / 凭据表列）纳入强制结果保护，同时细化环境变量引用（`$VAR`、`${VAR}`、`process.env`、`os.getenv`）、示例配置与占位符（`{{...}}`、`<...>`、`your_api_key_here`、`changeme` 等）免误拦，并新增正反配对回归。
+  - 新增线性时间结构化商务合同/报价明细表检测（`hasCommercialContractTable`）覆盖原遗漏的 4 条 `nee-006` 样本，普通金额查询、汇总统计与财务说明零误报；新增内置「商务与报价保护包」模板。
+  - 统一真实运行时与 Replay 引擎的输入/结果策略判定（共用 `src/judge/policy.ts`）。
+- **严格演练工具隔离与多城市合成业务夹具**（`src/demo/{sandbox-tools,manager,topology}.ts`、`src/runtime.ts`、`src/hooks/tools.ts`）：
+  - 演练作用域改用 `agentCtx.tools.restrict({ allow: [], deny })` 彻底屏蔽全部继承与动态挂载的宿主/MCP 工具（兼容 DSH `0.2.2` 与 `0.3.0-rc.2`），叠加 `runtime.registerDemoScope` 执行层双保险，并在发起回合前实测校验可见工具清单；一旦发现范围外工具立即中止演练并标为 `environment_error`。
+  - 拓扑视图改为展示真实隔离验证状态与评审健康状态。
+  - 模拟数据库与工单夹具按城市（长沙/杭州/武汉/南昌/郑州/南京/广州/上海）、网元、告警号、工单号与统计 SQL 返回匹配合成数据，支持正常空结果与模拟查询异常。
+- **可信演练统计与审计关联修复**（`src/demo/{observer,manager}.ts`、`src/hooks/context.ts`、`src/panel/status.ts`、`src/client/{panel,demo-tab,topology-view,session-security-view}.tsx`）：
+  - 重构演练统计口径：分离有效硬拦截、良性任务完成、误拦、误告警、模型显式拒答与审批介入；将语义评审实调、成功、失败、空输出跳过与缓存计数严格拆开；评审故障不再计入业务风险告警，审批请求不再直接计为误报，无护栏对照显式标注为「理论对照（无护栏推算，非实测 A/B）」，评审失效或隔离异常批次不可判定为验收通过。
+  - 修复 `toolViewOf()` 在工具存在 `description` 时提前返回导致丢失 `callId` 的问题；修复 `sh-demo-run-*` 演练会话在面板中被截断为 `sh-demo-` 导致事件与会话筛选混叠的问题，并在事件页区分「系统/评审异常」与业务安全风险。
+  - 保留 Session v4 Replay 落盘修复（补齐 `tool-call` 前置 `assistant/message` 声明，修复 DSH `0.3.0-rc.2` 加载报错）。
+
+## 1.25.0 — 2026-12-15
+
+- 新增使用视图、管理视图、四套业务模板、规则包草稿、发布校验、版本回滚及会话级加严。演示视图切换不提供账号隔离。
+- 按智能体预设、场景和个人限制生成生效策略。支持主模型白名单、评审和起草路由、附加通知、审计账本和逐轮预算。
+- 工具描述告警继续执行后续检查。策略禁用优先于自动授予，规则包要求的审批不能被 allowOnce 免除。宿主返回与插件直接决定分别记录。
+- 使用说明见 MANUAL §4.7a。规则包默认未绑定，旧配置继续生效。
+
 ## 1.24.4 — 2026-12-11
 
 **修复「全量数据集回放」同时勾选「生成对话到工作区『测试』」与「经宿主管线落账」时工具面/结果面用例无法写入「测试」工作区的 Bug，并在「真机 Agent Loop」模式下明示当前跟随「设置」页生效的语义判官状态。**

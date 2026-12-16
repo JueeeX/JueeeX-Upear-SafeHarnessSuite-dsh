@@ -25,6 +25,10 @@ export interface PostureProbe {
   versionMismatch?(): readonly string[]
   /** Configured input engine and its live status. */
   engine?(): PostureEnv['engine']
+  /** Semantic-judge route health (1.26.0). */
+  judgeHealth?(): PostureEnv['judgeHealth']
+  /** Enabled non-official third-party plugin package names in the current profile (1.27.0). */
+  thirdPartyPlugins?(): readonly string[] | undefined
 }
 
 /** One completed posture report. */
@@ -66,6 +70,8 @@ async function collectEnv(runtime: Runtime, probe: PostureProbe): Promise<Postur
   }
 
   const hmrMode = safe('hmrMode', probe.hmrMode)
+  const judgeHealth = safe('judgeHealth', probe.judgeHealth)
+  const thirdPartyPlugins = safe('thirdPartyPlugins', probe.thirdPartyPlugins)
   const env: PostureEnv = {
     sandbox: safe('sandbox', probe.sandbox),
     approvalPolicy: safe('approval', probe.approvalPolicy),
@@ -73,6 +79,8 @@ async function collectEnv(runtime: Runtime, probe: PostureProbe): Promise<Postur
     ...(hmrMode === undefined ? {} : { hmrMode }),
     versionMismatch: safe('version', probe.versionMismatch),
     engine: safe('engine', probe.engine),
+    ...(judgeHealth === undefined ? {} : { judgeHealth }),
+    ...(thirdPartyPlugins === undefined ? {} : { thirdPartyPlugins }),
     rules: {
       loaded: true,
       hash: runtime.engine.rulesetHash,
